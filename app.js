@@ -1,0 +1,1227 @@
+/* BookNest - giao diện quản lý nhà sách kết nối Node.js API và MySQL. */
+'use strict';
+
+const todayISO = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+const money = n => new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND', maximumFractionDigits: 0 }).format(Number(n || 0));
+const num = n => new Intl.NumberFormat('vi-VN').format(Number(n || 0));
+const dateVN = v => v ? new Date(`${v}T00:00:00`).toLocaleDateString('vi-VN') : '—';
+const uid = prefix => `${prefix}${Date.now().toString().slice(-7)}${Math.floor(Math.random()*90+10)}`;
+const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const addDays = (date, days) => { const d = new Date(`${date}T00:00:00`); d.setDate(d.getDate()+Number(days)); return d.toISOString().slice(0,10); };
+const addMonths = (date, months) => { const d = new Date(`${date}T00:00:00`); d.setMonth(d.getMonth()+Number(months)); return d.toISOString().slice(0,10); };
+const monthStart = value => `${value}-01`;
+const inMonth = (date, ym) => String(date || '').startsWith(ym);
+
+const seedState = () => {
+  const inventoryMoves = [
+    {date:'2026-11-06',bookId:'S001',qty:-2,type:'sale',ref:'HD0001'},
+    {date:'2026-11-10',bookId:'S002',qty:10,type:'import',ref:'PN0001'},
+    {date:'2026-11-15',bookId:'S002',qty:-11,type:'sale',ref:'HD0002'},
+    {date:'2026-11-12',bookId:'S006',qty:-1,type:'sale',ref:'HD0003'}
+  ];
+  const books = (window.BOOKNEST_SEED?.books || []).map(book => {
+    const net = inventoryMoves.filter(move => move.bookId === book.id).reduce((sum, move) => sum + move.qty, 0);
+    return {...book, openingStock: book.stock - net};
+  });
+  const makeReferences=(key,prefix)=>[...new Set(books.map(book=>book[key]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'vi')).map((name,index)=>({id:`${prefix}${String(index+1).padStart(3,'0')}`,name}));
+  const bookReferences={authors:makeReferences('author','TG'),categories:makeReferences('category','TL'),publishers:makeReferences('publisher','NXB')};
+  return {
+    page:'dashboard', role:'manager', currentUserId:null, baseMonth:todayISO().slice(0,7),
+    ui:{lookupBookPage:1,lookupBookQuery:'',catalogPage:1},
+    settings:{
+      minImportQty:150, maxStockBeforeImport:300, maxDebt:1000000, minStockAfterSale:20, salePriceFactor:1.05,
+      useDebtCollectionRule:true, returnDays:7, wearFeeRate:10, minStockAfterExchange:20,
+      memberDiscounts:[5,10,20], memberMonthlyFees:[50000,100000,200000], annualFeeDiscount:10,
+      damagedAtLeast50Discount:60, damagedBelow50Discount:30, maxMarkdownQty:50
+    },
+    suppliers:structuredClone(window.BOOKNEST_SEED?.suppliers || []),
+    bookReferences,
+    books,
+    customers:structuredClone(window.BOOKNEST_SEED?.customers || []),
+    users:structuredClone(window.BOOKNEST_SEED?.users || []),
+    inventoryMoves,
+    debtMoves:[
+      {date:'2026-11-06',customerId:'KH001',amount:36500,type:'creditSale',ref:'HD0001'},
+      {date:'2026-11-12',customerId:'KH003',amount:92400,type:'creditSale',ref:'HD0003'}
+    ],
+    invoices:[
+      {id:'HD0001',date:'2026-11-06',customerId:'KH001',items:[{bookId:'S001',qty:2,unitPrice:68250,discountRate:0,returnedQty:0}],subtotal:136500,discount:0,total:136500,paid:100000,debt:36500},
+      {id:'HD0002',date:'2026-11-15',customerId:'KH002',items:[{bookId:'S002',qty:11,unitPrice:78750,discountRate:0,returnedQty:0}],subtotal:866250,discount:0,total:866250,paid:866250,debt:0},
+      {id:'HD0003',date:'2026-11-12',customerId:'KH003',items:[{bookId:'S006',qty:1,unitPrice:92400,discountRate:0,returnedQty:0}],subtotal:92400,discount:0,total:92400,paid:0,debt:92400}
+    ],
+    importReceipts:[{id:'PN0001',date:'2026-11-10',supplierId:'NCC002',items:[{bookId:'S002',qty:10,unitCost:75000}],total:750000}],
+    receipts:[], returns:[], memberships:[],
+    promotions:[{id:'KM001',name:'Tuần lễ sách tháng 11',start:'2026-11-01',end:'2026-11-30',condition:'Áp dụng cho sách được chọn',discount:5,allBooks:false,bookIds:['S003','S006']}],
+    markdowns:[], payments:[],
+    notifications:[{id:1,text:'Chào mừng bạn đến với BookNest. Đây là dữ liệu minh họa.',date:todayISO(),type:'info'}]
+  };
+};
+
+let state = seedState();
+let backendReady = false;
+let saveQueue = Promise.resolve();
+state.ui = state.ui || {lookupBookPage:1,lookupBookQuery:'',catalogPage:1};
+state.ui.catalogPage = state.ui.catalogPage || 1;
+state.suppliers = (state.suppliers || []).map((supplier,index) => typeof supplier === 'string' ? {id:`NCC${String(index+1).padStart(3,'0')}`,name:supplier} : supplier);
+const deriveBookReferences=(field,prefix)=>[...new Set((state.books||[]).map(book=>book[field]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'vi')).map((name,index)=>({id:`${prefix}${String(index+1).padStart(3,'0')}`,name}));
+state.bookReferences=state.bookReferences||{authors:deriveBookReferences('author','TG'),categories:deriveBookReferences('category','TL'),publishers:deriveBookReferences('publisher','NXB')};
+state.bookReferences.authors ||= deriveBookReferences('author','TG');
+state.bookReferences.categories ||= deriveBookReferences('category','TL');
+state.bookReferences.publishers ||= deriveBookReferences('publisher','NXB');
+state.customers = (state.customers || []).map(c => ({...c,birthDate:c.birthDate || ''}));
+state.books = (state.books || []).map((book,index) => ({...book,cover:book.cover || `assets/covers/book-${String(index+1).padStart(3,'0')}.webp`}));
+state.users = (state.users || []).map(user => ({...user,active:user.active !== false}));
+state.payments = state.payments || [];
+if (state.settings.damagedAtLeast50Discount === 30 && state.settings.damagedBelow50Discount === 60) {
+  state.settings.damagedAtLeast50Discount = 60;
+  state.settings.damagedBelow50Discount = 30;
+}
+
+const activeUser = () => state.users.find(user => user.id === state.currentUserId && user.active) || null;
+const currentCustomer = () => {
+  const user = activeUser();
+  return user?.customerId ? customerById(user.customerId) : null;
+};
+const BOOKS_PER_PAGE = 10;
+let lookupBookQuery = state.ui.lookupBookQuery || '';
+let lookupBookPage = Number(state.ui.lookupBookPage || 1);
+let catalogQuery='';
+let catalogPage=Number(state.ui.catalogPage||1);
+let customerLookupPage=1;
+let customerLookupId='',customerLookupName='',customerLookupPhone='';
+const CUSTOMERS_PER_PAGE=10;
+const customerSearchIndex=new WeakMap();
+let invoiceLookupPage=1;
+let invoiceLookupId='',invoiceLookupName='',invoiceLookupPhone='';
+const INVOICES_PER_PAGE=10;
+
+const pageMeta = {
+  dashboard:['Tổng quan','Theo dõi nhanh hoạt động nhà sách và các công việc thường dùng.','home'],
+  notifications:['Thông báo','Theo dõi thông báo kết quả xử lý, lỗi nghiệp vụ và thay đổi dữ liệu.','bell'],
+  catalog:['Danh mục sách','Quản lý thông tin đầu sách, giá nhập, tồn kho và vị trí kệ.','book-open'],
+  bookData:['Dữ liệu sách','Quản lý danh mục tác giả, thể loại và nhà xuất bản.','package'],
+  import:['Phiếu nhập sách','Nhập sách từ nhà cung cấp và cập nhật tồn kho.','package'],
+  sales:['Hóa đơn bán sách','Tạo hóa đơn, tính giá bán, ưu đãi, tiền khách trả và công nợ.','shopping-cart'],
+  receipt:['Thu tiền nợ','Ghi nhận khoản khách thanh toán và cập nhật số nợ còn lại.','wallet'],
+  returns:['Đổi / Trả sách','Kiểm tra hóa đơn, thời hạn và tính số tiền đổi trả.','repeat'],
+  members:['Thẻ thành viên','Đăng ký thẻ tháng hoặc thẻ năm và mức ưu đãi.','star'],
+  promotions:['Chương trình khuyến mãi','Thiết lập thời gian, mức giảm và phạm vi áp dụng.','gift'],
+  markdown:['Sách giảm giá','Lập danh sách sách hư hỏng cần bán giảm giá.','tag'],
+  lookupBooks:['Tra cứu sách','Tìm theo tên sách, thể loại, tác giả hoặc nhà xuất bản.','search'],
+  lookupCustomers:['Tra cứu khách hàng','Xem hồ sơ, công nợ và lịch sử mua hàng.','user'],
+  lookupInvoices:['Tra cứu hóa đơn','Tìm hóa đơn theo mã hóa đơn, tên hoặc số điện thoại khách hàng.','receipt'],
+  reportStock:['Báo cáo tồn kho','Tổng hợp tồn đầu, nhập, bán và tồn cuối theo tháng.','warehouse'],
+  reportDebt:['Báo cáo công nợ','Theo dõi nợ đầu, bán chịu, thu tiền và nợ cuối.','receipt'],
+  reportRevenue:['Báo cáo doanh thu','Xem doanh thu từng ngày hoặc từng sách trong tháng.','chart'],
+  users:['Người dùng & phân quyền','Quản lý tài khoản theo các vai trò trong báo cáo.','users'],
+  suppliers:['Nhà cung cấp','Quản lý danh mục nhà cung cấp dùng khi lập phiếu nhập.','package'],
+  stockHistory:['Nhật ký nhập xuất kho','Theo dõi các lần nhập, bán, đổi trả và điều chỉnh tồn kho.','warehouse'],
+  settings:['Thay đổi quy định','Cập nhật các tham số nghiệp vụ của nhà sách.','settings']
+};
+const iconPaths = {
+  home:'<path d="m3 10 9-7 9 7"/><path d="M5 9v12h14V9M9 21v-7h6v7"/>',
+  'book-open':'<path d="M12 7v14"/><path d="M3 18V5a2 2 0 0 1 2-2h3a4 4 0 0 1 4 4 4 4 0 0 1 4-4h3a2 2 0 0 1 2 2v13"/><path d="M3 18h5a4 4 0 0 1 4 3 4 4 0 0 1 4-3h5"/>',
+  package:'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 8 9 5 9-5M3 8v9l9 5 9-5V8M12 13v9"/>',
+  'shopping-cart':'<circle cx="9" cy="20" r="1"/><circle cx="18" cy="20" r="1"/><path d="M2 3h2l2.5 12.5a2 2 0 0 0 2 1.5h9.7a2 2 0 0 0 2-1.6L22 8H5"/>',
+  wallet:'<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 9h18M16 15h2"/>',
+  repeat:'<path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3"/>',
+  star:'<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z"/>',
+  gift:'<rect x="3" y="8" width="18" height="13" rx="2"/><path d="M12 8v13M2 12h20M12 8H7.5a2.5 2.5 0 1 1 2.5-2.5V8Zm0 0h4.5A2.5 2.5 0 1 0 14 5.5V8Z"/>',
+  tag:'<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8Z"/><circle cx="7.5" cy="7.5" r="1"/>',
+  calendar:'<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  user:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  warehouse:'<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V10Z"/><path d="M9 21v-7h6v7M3 10h18"/>',
+  receipt:'<path d="M5 3h14v18l-3-2-4 2-4-2-3 2V3Z"/><path d="M8 8h8M8 12h8M8 16h4"/>',
+  chart:'<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM20 8v6M23 11h-6"/>',
+  bell:'<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/>' ,
+  settings:'<circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a2 2 0 1 1-2.8 2.8l-.1-.1a2 2 0 0 0-3.4 1.4v.3a2 2 0 1 1-4 0v-.2A2 2 0 0 0 5.8 17l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a2 2 0 0 0-1.4-3.4h-.3a2 2 0 1 1 0-4h.2A2 2 0 0 0 3 4.2l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a2 2 0 0 0 3.4-1.4v-.3a2 2 0 1 1 4 0v.2A2 2 0 0 0 16.6 1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a2 2 0 0 0 1.4 3.4h.3a2 2 0 1 1 0 4h-.2a2 2 0 0 0-1.5 3.8Z"/>',
+};
+const svgIcon=name=>`<svg class="nav-icon-svg" viewBox="0 0 24 24" aria-hidden="true">${iconPaths[name]||iconPaths.book}</svg>`;
+const navGroups = [
+  {label:'',items:[['dashboard','Tổng quan'],['notifications','Thông báo']]},
+  {label:'DANH MỤC',items:[['catalog','Danh mục sách'],['bookData','Dữ liệu sách'],['suppliers','Nhà cung cấp']]},
+  {label:'NGHIỆP VỤ',items:[['import','Phiếu nhập sách'],['sales','Bán sách'],['receipt','Thu tiền nợ'],['returns','Đổi / Trả sách'],['members','Thẻ thành viên'],['promotions','Khuyến mãi'],['markdown','Sách giảm giá']]},
+  {label:'TRA CỨU',items:[['lookupBooks','Tra cứu sách'],['lookupCustomers','Tra cứu khách hàng'],['lookupInvoices','Tra cứu hóa đơn']]},
+  {label:'BÁO CÁO & HỆ THỐNG',items:[['reportStock','Báo cáo tồn kho'],['reportDebt','Báo cáo công nợ'],['reportRevenue','Báo cáo doanh thu'],['stockHistory','Nhật ký nhập xuất kho'],['users','Người dùng'],['settings','Quy định hệ thống']]}
+];
+const defaultPagePermissions = {
+  manager:Object.keys(pageMeta),
+  warehouse:['dashboard','notifications','import','markdown','lookupBooks','lookupCustomers','reportStock','reportDebt'],
+  cashier:['dashboard','notifications','sales','receipt','returns','members','lookupBooks','lookupCustomers','lookupInvoices'],
+  customer:['dashboard','notifications','lookupBooks','lookupCustomers','lookupInvoices'],
+  director:['dashboard','notifications','lookupBooks','lookupCustomers','lookupInvoices','reportStock','reportDebt','reportRevenue','stockHistory']
+};
+const defaultActionPermissions = {
+  'add-book':['manager'],'edit-book':['manager'],'delete-book':['manager'],
+  'add-book-reference':['manager'],'edit-book-reference':['manager'],'delete-book-reference':['manager'],
+  'add-supplier':['manager'],'edit-supplier':['manager'],'delete-supplier':['manager'],
+  'add-customer':['manager','cashier'],'edit-customer':['manager','cashier'],'delete-customer':['manager'],
+  'edit-own-profile':['customer'],
+};
+const actionLabels = {
+  'add-book':'Thêm đầu sách',
+  'edit-book':'Sửa thông tin đầu sách',
+  'delete-book':'Xóa đầu sách',
+  'add-book-reference':'Thêm dữ liệu sách (Tác giả / Thể loại / NXB)',
+  'edit-book-reference':'Sửa dữ liệu sách',
+  'delete-book-reference':'Xóa dữ liệu sách',
+  'add-supplier':'Thêm nhà cung cấp',
+  'edit-supplier':'Sửa nhà cung cấp',
+  'delete-supplier':'Xóa nhà cung cấp',
+  'add-customer':'Thêm khách hàng mới',
+  'edit-customer':'Sửa thông tin khách hàng (địa chỉ, SĐT, email...)',
+  'delete-customer':'Xóa hồ sơ khách hàng',
+  'edit-own-profile':'Khách hàng tự sửa thông tin cá nhân của mình',
+};
+const builtInRoleNames={manager:'Quản lý (Admin)',warehouse:'Thủ kho',cashier:'Thu ngân',customer:'Khách hàng',director:'Giám đốc · Chỉ xem'};
+const getAllRoles = () => ({...builtInRoleNames, ...(state.customRoles || {})});
+const getRoleName = role => getAllRoles()[role] || role;
+const getEditableRoles = () => Object.keys(getAllRoles()).filter(r => r !== 'manager');
+let selectedPermissionRole = 'cashier';
+
+function ensurePermissionState(){
+  state.customRoles = (state.customRoles && typeof state.customRoles === 'object') ? state.customRoles : {};
+  state.rolePermissions = (state.rolePermissions && typeof state.rolePermissions === 'object') ? state.rolePermissions : structuredClone(defaultPagePermissions);
+  state.actionPermissions = (state.actionPermissions && typeof state.actionPermissions === 'object') ? state.actionPermissions : structuredClone(defaultActionPermissions);
+  Object.keys(defaultPagePermissions).forEach(role => {
+    if (!Array.isArray(state.rolePermissions[role])) state.rolePermissions[role] = [...defaultPagePermissions[role]];
+    if (!state.rolePermissions[role].includes('dashboard')) state.rolePermissions[role].unshift('dashboard');
+  });
+  Object.keys(state.customRoles).forEach(role => {
+    if (!Array.isArray(state.rolePermissions[role])) state.rolePermissions[role] = ['dashboard','notifications'];
+    if (!state.rolePermissions[role].includes('dashboard')) state.rolePermissions[role].unshift('dashboard');
+  });
+  state.rolePermissions.manager = Object.keys(pageMeta);
+  Object.keys(defaultActionPermissions).forEach(action => {
+    if (!Array.isArray(state.actionPermissions[action])) state.actionPermissions[action] = [...defaultActionPermissions[action]];
+    if (action !== 'edit-own-profile' && !state.actionPermissions[action].includes('manager')) state.actionPermissions[action].unshift('manager');
+  });
+}
+ensurePermissionState();
+
+const isAdmin = () => state.role === 'manager';
+const can = page => {
+  if (isAdmin()) return true;
+  if (page === 'users') return false;
+  return (state.rolePermissions?.[state.role] || []).includes(page);
+};
+const canPerform = action => {
+  if (isAdmin()) return true;
+  const adminOnly = ['toggle-user','edit-user','delete-user','select-perm-role','reset-permissions','delete-custom-role','reset-demo','backup-data','restore-data'];
+  if (adminOnly.includes(action)) return false;
+  if (action === 'logout') return true;
+  if (['add-import-line','calculate-import'].includes(action)) return can('import');
+  if (['add-sale-line','calculate-sale'].includes(action)) return can('sales');
+  if (action === 'calculate-return') return can('returns');
+  if (action === 'calculate-markdown') return can('markdown');
+  if (action === 'remove-line') return can('import') || can('sales');
+  const allowed = state.actionPermissions?.[action];
+  if (Array.isArray(allowed)) return allowed.includes(state.role);
+  return !['director','customer'].includes(state.role);
+};
+const canEditCustomer = id => {
+  if (isAdmin()) return true;
+  if (state.role === 'customer') {
+    return Boolean(id) && activeUser()?.customerId === id && (canPerform('edit-own-profile') || canPerform('edit-customer'));
+  }
+  return canPerform('edit-customer');
+};
+const canManageBooks = () => canPerform('add-book') || canPerform('edit-book');
+const canManageSuppliers = () => canPerform('add-supplier') || canPerform('edit-supplier');
+const canAddCustomer = () => canPerform('add-customer');
+const save = () => {
+  if (!backendReady) return Promise.resolve();
+  const snapshot = structuredClone(state);
+  saveQueue = saveQueue.then(async () => {
+    const response = await fetch('/api/state', {method:'PUT', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body:JSON.stringify(snapshot)});
+    if (!response.ok) {
+      const data = await response.json().catch(()=>({}));
+      throw new Error(data.message || 'Không thể lưu dữ liệu lên máy chủ.');
+    }
+  }).catch(error => { console.error(error); toast(error.message || 'Lỗi kết nối máy chủ.', 'error'); });
+  return saveQueue;
+};
+const bookById = id => state.books.find(b=>b.id===id);
+const customerById = id => state.customers.find(c=>c.id===id);
+const activeMembership = c => c?.membership && c.membership.expires >= todayISO() ? c.membership : null;
+const activePromotionForBook = id => state.promotions.filter(p=>p.start<=todayISO()&&p.end>=todayISO()&&(p.allBooks||p.bookIds?.includes(id))).sort((a,b)=>b.discount-a.discount)[0] || null;
+const sellingPrice = b => Math.round(Number(b?.costPrice||0)*Number(state.settings.salePriceFactor||1.05));
+const memberDiscount = c => activeMembership(c)?.discount || 0;
+const effectiveDiscount = (bookId,c) => Math.max(memberDiscount(c),activePromotionForBook(bookId)?.discount||0);
+const toast = (message,type='success') => { const el=document.createElement('div'); el.className=`toast ${type==='error'?'error':type==='warning'?'warn':''}`; el.textContent=message; document.getElementById('toast-region').appendChild(el); setTimeout(()=>el.remove(),3600); };
+const addNotification = (text,type='info') => { state.notifications.unshift({id:Date.now(),text,date:todayISO(),type}); state.notifications=state.notifications.slice(0,15); save(); };
+const pageHeading = (title,desc,actions='') => `<div class="page-heading"><div><div class="eyebrow">BOOKNEST / QUẢN LÝ NHÀ SÁCH</div><h1>${title}</h1>${desc?`<p>${desc}</p>`:''}</div><div class="heading-actions">${actions}</div></div>`;
+const panel = (title,subtitle,body,tag='') => `<section class="panel"><div class="panel-header"><div><h2 class="panel-title">${title}</h2>${subtitle?`<div class="panel-subtitle">${subtitle}</div>`:''}</div>${tag?`<span class="panel-tag">${tag}</span>`:''}</div>${body}</section>`;
+const field = (label,name,type='text',value='',opts={}) => {
+  const required=opts.required===false?'':'required'; const min=opts.min!==undefined?`min="${opts.min}"`:''; const max=opts.max!==undefined?`max="${opts.max}"`:''; const step=opts.step?`step="${opts.step}"`:''; const hint=opts.hint?`<small>${opts.hint}</small>`:'';
+  if(type==='select') return `<div class="field"><label for="${name}">${label}</label><select id="${name}" name="${name}" ${required}>${opts.options||''}</select>${hint}</div>`;
+  return `<div class="field"><label for="${name}">${label}</label><input id="${name}" name="${name}" type="${type}" value="${escapeHTML(value)}" ${required} ${min} ${max} ${step} ${opts.extra||''} placeholder="${opts.placeholder||''}" />${hint}</div>`;
+};
+const requiredLegend = `<div class="required-legend"><b>*</b> Thông tin bắt buộc. Trường không có dấu * là không bắt buộc.</div>`;
+const entryActions = (saveLabel, extra='') => `<div class="entry-form-footer">${requiredLegend}<div class="form-actions"><button type="button" class="btn btn-secondary" data-action="new-record">Ghi mới</button>${extra}<button type="submit" class="btn btn-primary">${saveLabel}</button><button type="button" class="btn btn-ghost" data-action="close-entry">Đóng</button></div></div>`;
+const modalEntryActions = (saveLabel, allowNew=true) => `${requiredLegend}<div class="form-actions">${allowNew?'<button type="button" class="btn btn-secondary" data-action="new-record">Ghi mới</button>':''}<button type="submit" class="btn btn-primary">${saveLabel}</button><button type="button" class="btn btn-ghost" data-action="close-modal">Đóng</button></div>`;
+const bookOptions = (selected='') => `<option value="">Chọn sách...</option>`+state.books.map(b=>`<option value="${b.id}" ${b.id===selected?'selected':''}>${b.id} · ${escapeHTML(b.name)} (tồn ${b.stock})</option>`).join('');
+const customerOptions = (selected='') => `<option value="">Chọn khách hàng...</option>`+state.customers.map(c=>`<option value="${c.id}" ${c.id===selected?'selected':''}>${c.id} · ${escapeHTML(c.name)} — ${c.phone}</option>`).join('');
+const supplierOptions = (selected='') => `<option value="">Chọn nhà cung cấp...</option>`+state.suppliers.map(s=>`<option ${s.id===selected?'selected':''} value="${escapeHTML(s.id)}">${escapeHTML(s.name)}</option>`).join('');
+const bookCover = b => b?.cover || 'assets/covers/book-001.webp';
+const statusBadge = (text,type='success') => `<span class="status ${type}">${text}</span>`;
+const printButton = label=>' <button class="btn btn-secondary" data-action="print">▣ '+label+'</button>';
+const exportButton = label=>' <button class="btn btn-secondary" data-action="export-current">⇩ '+label+'</button>';
+const emptyState = text => `<div class="empty-state"><div class="empty-icon">⌕</div>${text}</div>`;
+
+function showLogin(){
+  document.getElementById('login-screen').hidden=false;
+  const loginForm=document.getElementById('login-form');
+  const registerForm=document.getElementById('register-form');
+  if(loginForm)loginForm.hidden=false;
+  if(registerForm)registerForm.hidden=true;
+  document.getElementById('app-shell').hidden=true;
+  document.getElementById('chatbox')?.setAttribute('hidden','');
+  document.querySelectorAll('[data-action="open-chat"]').forEach(el=>el.setAttribute('hidden',''));
+  const toastRegion=document.getElementById('toast-region');if(toastRegion)toastRegion.innerHTML='';
+  const input=document.querySelector('#login-form [name="username"]');
+  if(input) setTimeout(()=>input.focus(),0);
+}
+function showApplication(){
+  document.getElementById('login-screen').hidden=true;
+  document.getElementById('app-shell').hidden=false;
+  document.querySelectorAll('[data-action="open-chat"]').forEach(el=>el.removeAttribute('hidden'));
+}
+function getNavLabel(id,fallback){
+  if(state.role==='customer'){
+    if(id==='lookupCustomers')return 'Thông tin của tôi';
+    if(id==='lookupInvoices')return 'Hóa đơn của tôi';
+  }
+  return fallback||pageMeta[id]?.[0]||id;
+}
+function renderNav(){
+  const host=document.getElementById('main-nav');
+  host.innerHTML=navGroups.map(group=>{
+    const visible=group.items.filter(([id])=>can(id)); if(!visible.length)return '';
+    const rawGroupLabel=(state.role==='customer'&&group.label==='TRA CỨU')?'TÀI KHOẢN & TRA CỨU':group.label;
+    const groupHeading=rawGroupLabel?`<div class="nav-group-label">${rawGroupLabel}</div>`:'';
+    return groupHeading+visible.map(([id,label])=>`<button class="nav-link ${state.page===id?'active':''}" data-nav="${id}"><span class="nav-icon">${svgIcon(pageMeta[id][2])}</span><span>${getNavLabel(id,label)}</span></button>`).join('');
+  }).join('');
+  const user=activeUser();
+  document.getElementById('user-avatar').textContent=({manager:'QL',warehouse:'TK',cashier:'TN',customer:'KH',director:'GD'}[state.role]||getRoleName(state.role).slice(0,2).toUpperCase()||'BN');
+  document.getElementById('top-user-name').textContent=user?.name||'Tài khoản';
+  document.getElementById('top-role-name').textContent=getRoleName(state.role);
+}
+
+function render(){
+  if(!activeUser()) { state.currentUserId=null; showLogin(); return; }
+  showApplication();
+  if(!can(state.page)) state.page='dashboard';
+  renderNav();
+  const meta=pageMeta[state.page]||pageMeta.dashboard;
+  document.getElementById('breadcrumb-current').textContent=getNavLabel(state.page,meta[0]);
+  document.getElementById('top-date').textContent=new Date().toLocaleDateString('vi-VN',{weekday:'short',day:'2-digit',month:'short',year:'numeric'});
+  const pages={dashboard:renderDashboard,catalog:renderCatalog,bookData:renderBookData,import:renderImport,sales:renderSales,receipt:renderReceipt,returns:renderReturns,members:renderMembers,promotions:renderPromotions,markdown:renderMarkdown,lookupBooks:renderLookupBooks,lookupCustomers:renderLookupCustomers,lookupInvoices:renderLookupInvoices,reportStock:renderReportStock,reportDebt:renderReportDebt,reportRevenue:renderReportRevenue,users:renderUsers,suppliers:renderSuppliers,stockHistory:renderStockHistory,settings:renderSettings,notifications:renderNotifications};
+  document.getElementById('main-content').innerHTML=(pages[state.page]||renderDashboard)();
+  bindLiveCalculations();
+}
+
+async function signIn(form){
+  const username=String(new FormData(form).get('username')||'').trim().toLowerCase();
+  const password=String(new FormData(form).get('password')||'');
+  const error=document.getElementById('login-error');
+  try{
+    const response=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({username,password})});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(data.message||'Tên đăng nhập hoặc mật khẩu không chính xác.');
+    const stateResponse=await fetch('/api/state',{credentials:'same-origin'});
+    if(!stateResponse.ok)throw new Error('Không tải được dữ liệu từ cơ sở dữ liệu.');
+    const saved=await stateResponse.json();
+    if(saved.state){state=saved.state;}else{state=seedState();}
+    state.users=state.users||[];
+    let user=state.users.find(item=>item.id===data.user.id);
+    if(!user){user={id:data.user.id,name:data.user.name,username:data.user.username,role:data.user.role,customerId:data.user.customerId,active:true};state.users.push(user);}
+    Object.assign(user,{name:data.user.name,username:data.user.username,role:data.user.role,customerId:data.user.customerId,active:true});
+    state.currentUserId=data.user.id;state.role=data.user.role;state.page='dashboard';
+    state.settings=state.settings||seedState().settings;state.payments=state.payments||[];
+    ensurePermissionState();backendReady=true;
+    lookupBookPage=1;lookupBookQuery='';customerLookupId='';customerLookupName='';customerLookupPhone='';invoiceLookupId='';invoiceLookupName='';invoiceLookupPhone='';customerLookupPage=1;invoiceLookupPage=1;catalogPage=1;catalogQuery='';
+    state.ui=state.ui||{};state.ui.lookupBookPage=1;state.ui.lookupBookQuery='';
+    save();error.hidden=true;form.reset();render();toast(`Xin chào ${user.name}. Vai trò: ${getRoleName(user.role)}.`);
+  }catch(err){error.textContent=err.message||'Không thể đăng nhập.';error.hidden=false;form.elements.password.value='';form.elements.password.focus();}
+}
+async function registerCustomer(form){
+  const values=new FormData(form);
+  const name=String(values.get('name')||'').trim();
+  const phone=String(values.get('phone')||'').trim();
+  const email=String(values.get('email')||'').trim();
+  const address=String(values.get('address')||'').trim();
+  const username=String(values.get('username')||'').trim().toLowerCase();
+  const password=String(values.get('password')||'');
+  const confirmPassword=String(values.get('confirmPassword')||'');
+  const error=document.getElementById('register-error');
+  try{
+    if(password!==confirmPassword)throw new Error('Mật khẩu nhập lại không khớp.');
+    const normalizedPhone=phone.replace(/[\s()-]/g,'');
+    if((state.customers||[]).some(customer=>String(customer.phone||'').replace(/[\s()-]/g,'')===normalizedPhone))throw new Error('Số điện thoại đã có trong hệ thống. Vui lòng đăng nhập hoặc dùng số khác.');
+    const response=await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({name,phone,email,address,username,password})});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(data.message||'Không thể tạo tài khoản.');
+
+    const stateResponse=await fetch('/api/state',{credentials:'same-origin'});
+    if(!stateResponse.ok)throw new Error('Tạo tài khoản thành công nhưng chưa tải được dữ liệu nhà sách. Hãy đăng nhập lại.');
+    const saved=await stateResponse.json();
+    state=saved.state||seedState();
+    state.customers=Array.isArray(state.customers)?state.customers:[];
+    state.users=Array.isArray(state.users)?state.users:[];
+    if(!state.customers.some(customer=>customer.id===data.customer.id))state.customers.push(data.customer);
+    let user=state.users.find(item=>item.id===data.user.id);
+    if(!user){user={id:data.user.id,name:data.user.name,username:data.user.username,role:'customer',customerId:data.user.customerId,active:true};state.users.push(user);}
+    Object.assign(user,{name:data.user.name,username:data.user.username,role:'customer',customerId:data.user.customerId,active:true});
+    state.currentUserId=data.user.id;
+    state.role='customer';
+    state.page='dashboard';
+    state.settings=state.settings||seedState().settings;
+    state.payments=state.payments||[];
+    ensurePermissionState();
+    backendReady=true;
+    lookupBookPage=1;lookupBookQuery='';customerLookupId='';customerLookupName='';customerLookupPhone='';invoiceLookupId='';invoiceLookupName='';invoiceLookupPhone='';customerLookupPage=1;invoiceLookupPage=1;catalogPage=1;catalogQuery='';
+    state.ui=state.ui||{};state.ui.lookupBookPage=1;state.ui.lookupBookQuery='';
+    await save();
+    form.reset();
+    error.hidden=true;
+    render();
+    toast(`Tạo tài khoản thành công. Chào mừng ${data.user.name}!`);
+  }catch(err){
+    error.textContent=err.message||'Không thể đăng ký tài khoản.';
+    error.hidden=false;
+    const passwordInput=form.elements.password;
+    const confirmInput=form.elements.confirmPassword;
+    if(passwordInput)passwordInput.value='';
+    if(confirmInput)confirmInput.value='';
+    passwordInput?.focus();
+  }
+}
+
+async function signOut(){
+  try{await fetch('/api/logout',{method:'POST',credentials:'same-origin'});}catch{}
+  backendReady=false;state.currentUserId=null;state.page='dashboard';closeModal();showLogin();
+}
+
+async function restoreSession(){
+  try{
+    const meResponse=await fetch('/api/me',{credentials:'same-origin'});
+    if(!meResponse.ok){render();return;}
+    const meData=await meResponse.json();
+    const stateResponse=await fetch('/api/state',{credentials:'same-origin'});
+    if(!stateResponse.ok)throw new Error('Không tải được dữ liệu từ máy chủ.');
+    const saved=await stateResponse.json();
+    state=saved.state||seedState();
+    state.users=state.users||[];
+    let user=state.users.find(item=>item.id===meData.user.id);
+    if(!user){user={id:meData.user.id,name:meData.user.name,username:meData.user.username,role:meData.user.role,customerId:meData.user.customerId,active:true};state.users.push(user);}
+    Object.assign(user,{name:meData.user.name,username:meData.user.username,role:meData.user.role,customerId:meData.user.customerId,active:true});
+    state.currentUserId=meData.user.id;state.role=meData.user.role;state.settings=state.settings||seedState().settings;state.payments=state.payments||[];
+    ensurePermissionState();backendReady=true;render();
+  }catch(error){console.error(error);backendReady=false;state.currentUserId=null;render();}
+}
+
+function renderDashboard(){
+  if(state.role==='customer'){
+    const own=currentCustomer();
+    if(!own)return pageHeading('Tài khoản chưa liên kết khách hàng','Vui lòng liên hệ Quản lý để liên kết tài khoản với hồ sơ khách hàng.');
+    const selfEditBtn=canEditCustomer(own.id)?`<button class="quick-action" data-action="edit-customer" data-id="${escapeHTML(own.id)}"><span class="quick-icon">✎</span><span><b>Sửa thông tin cá nhân</b><small>Đổi họ tên, ngày sinh, SĐT, địa chỉ, email</small></span></button>`:'';
+    return pageHeading(`Xin chào ${escapeHTML(own.name)}`,'Tra cứu sách và theo dõi thông tin cá nhân trong tài khoản của bạn.')+`<div class="stats-grid"><div class="stat-card"><div class="stat-top"><span>Tổng tiền đã mua</span><span class="stat-icon">＄</span></div><div class="stat-value">${money(own.totalSpent)}</div><div class="stat-foot">Lịch sử mua hàng của bạn</div></div><div class="stat-card"><div class="stat-top"><span>Công nợ hiện tại</span><span class="stat-icon">▤</span></div><div class="stat-value">${money(own.debt)}</div><div class="stat-foot">Mã khách hàng ${own.id}</div></div><div class="stat-card"><div class="stat-top"><span>Thẻ thành viên</span><span class="stat-icon">☆</span></div><div class="stat-value">${activeMembership(own)?activeMembership(own).discount+'%':'Chưa có'}</div><div class="stat-foot">${activeMembership(own)?`Hiệu lực đến ${dateVN(activeMembership(own).expires)}`:'Chưa đăng ký thẻ'}</div></div><div class="stat-card"><div class="stat-top"><span>Đầu sách hiện có</span><span class="stat-icon">▤</span></div><div class="stat-value">${num(state.books.length)}</div><div class="stat-foot">Có thể tra cứu trong danh mục</div></div></div><div class="quick-grid"><button class="quick-action" data-nav="lookupBooks"><span class="quick-icon">⌕</span><span><b>Tra cứu sách</b><small>Tìm tên sách, tác giả, thể loại</small></span></button><button class="quick-action" data-nav="lookupCustomers"><span class="quick-icon">♙</span><span><b>Thông tin của tôi</b><small>Xem hồ sơ và lịch sử mua hàng</small></span></button>${selfEditBtn}</div>`;
+  }
+  const totalStock=state.books.reduce((s,b)=>s+b.stock,0), debt=state.customers.reduce((s,c)=>s+c.debt,0), revenue=state.invoices.filter(x=>inMonth(x.date,state.baseMonth)).reduce((s,x)=>s+x.total,0);
+  const low=state.books.filter(b=>b.stock<=state.settings.minStockAfterSale);
+  const stats=[['Đầu sách',num(state.books.length),'Danh mục đang quản lý','▤'],['Tổng số lượng tồn',num(totalStock),'Quyển trong kho','▣'],['Doanh thu tháng',money(revenue),'Theo hóa đơn hợp lệ','↗'],['Tổng công nợ',money(debt),'Số nợ khách hàng hiện tại','＄']];
+  const statsHtml=stats.map(([label,value,foot,icon])=>`<div class="stat-card"><div class="stat-top"><span>${label}</span><span class="stat-icon">${icon}</span></div><div class="stat-value">${value}</div><div class="stat-foot">${foot}</div></div>`).join('');
+  const actions=[['import','package','Lập phiếu nhập','Nhập sách từ nhà cung cấp'],['sales','shopping-cart','Bán sách','Tạo hóa đơn mới'],['receipt','wallet','Thu tiền nợ','Cập nhật công nợ'],['lookupBooks','search','Tra cứu sách','Tìm nhanh đầu sách'],['reportRevenue','chart','Báo cáo doanh thu','Xem kết quả kinh doanh']].filter(([id])=>can(id));
+  const quick=actions.map(([id,ic,title,sub])=>`<button class="quick-action" data-nav="${id}"><span class="quick-icon">${svgIcon(ic)}</span><span><b>${title}</b><small>${sub}</small></span></button>`).join('');
+  const recent=state.invoices.slice().sort((a,b)=>b.date.localeCompare(a.date)).slice(0,5).map(i=>{const c=customerById(i.customerId);return `<tr><td class="td-main">${i.id}</td><td>${escapeHTML(c?.name||'Khách lẻ')}</td><td>${dateVN(i.date)}</td><td>${money(i.total)}</td><td>${statusBadge(i.debt>0?'Còn nợ':'Đã thanh toán',i.debt>0?'warning':'success')}</td></tr>`;}).join('');
+  const lowHtml=low.length?low.slice(0,5).map(b=>`<div class="book-row"><img class="book-cover" src="${bookCover(b)}" alt="Bìa ${escapeHTML(b.name)}" onerror="this.onerror=null;this.src='assets/covers/book-001.webp'"><div class="book-row-info"><b>${escapeHTML(b.name)}</b><small>${b.id} · Kệ ${escapeHTML(b.location)}</small></div><span class="stock-pill">${b.stock} quyển</span></div>`).join(''):emptyState('Chưa có sách ở mức tồn thấp.');
+  const bars=Array.from({length:6},(_,i)=>{const month=new Date();month.setMonth(month.getMonth()-5+i);const ym=month.toISOString().slice(0,7);const sum=state.invoices.filter(x=>inMonth(x.date,ym)).reduce((s,x)=>s+x.total,0);return {label:month.toLocaleDateString('vi-VN',{month:'short'}),sum};});const max=Math.max(1,...bars.map(x=>x.sum));
+  return pageHeading('Chào mừng đến với BookNest','Tổng quan nhanh tình hình hoạt động của nhà sách.')+
+    `<div class="stats-grid">${statsHtml}</div><div class="panel"><div class="panel-header"><div><h2 class="panel-title">Thao tác nhanh</h2><div class="panel-subtitle">Các công việc thường dùng được đặt ngay trên màn hình chính.</div></div><span class="panel-tag">Truy cập nhanh</span></div><div class="quick-grid">${quick}</div></div>`+
+    `<div class="dashboard-grid"><div>${panel('Doanh thu gần đây','Tổng tiền hóa đơn theo tháng trong dữ liệu demo.',`<div class="chart-wrap">${bars.map(x=>`<div class="chart-col"><div class="chart-bar" style="height:${Math.max(3,x.sum/max*82)}%" title="${money(x.sum)}"></div><span>${x.label}</span></div>`).join('')}</div><div class="chart-legend"><span class="legend-dot"></span> Doanh thu theo hóa đơn</div>`)}${panel('Hóa đơn gần đây','Những giao dịch bán sách mới nhất.',`<div class="table-wrap"><table><thead><tr><th>Mã hóa đơn</th><th>Khách hàng</th><th>Ngày lập</th><th>Tổng tiền</th><th>Trạng thái</th></tr></thead><tbody>${recent||'<tr><td colspan="5">Chưa có hóa đơn.</td></tr>'}</tbody></table></div>`)}</div><div>${panel('Sách cần chú ý','Sách có tồn kho bằng hoặc thấp hơn mức tồn tối thiểu.',lowHtml,`${low.length} đầu sách`)}</div></div>`;
+}
+function renderCatalogResults(){
+  const query=catalogQuery.trim().toLocaleLowerCase('vi-VN');
+  const matches=state.books.filter(book=>[book.id,book.name,book.author,book.category,book.publisher].join(' ').toLocaleLowerCase('vi-VN').includes(query));
+  const totalPages=Math.max(1,Math.ceil(matches.length/BOOKS_PER_PAGE));catalogPage=Math.min(Math.max(1,catalogPage),totalPages);state.ui.catalogPage=catalogPage;
+  const start=(catalogPage-1)*BOOKS_PER_PAGE,visible=matches.slice(start,start+BOOKS_PER_PAGE);
+  const rows=visible.map(b=>`<tr><td class="muted">${escapeHTML(b.id)}</td><td><div class="book-cell"><img class="book-cover" src="${escapeHTML(bookCover(b))}" alt="Bìa ${escapeHTML(b.name)}" width="44" height="66" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='assets/covers/book-001.webp'"><div><button class="book-title-link" data-action="view-book" data-id="${escapeHTML(b.id)}">${escapeHTML(b.name)}</button><small>${escapeHTML(b.category)}</small></div></div></td><td>${escapeHTML(b.author)}</td><td>${escapeHTML(b.publisher)}</td><td>${money(b.costPrice)}</td><td>${b.stock<=state.settings.minStockAfterSale?statusBadge(`${b.stock} quyển`,'warning'):statusBadge(`${b.stock} quyển`,'success')}</td><td>${escapeHTML(b.location)}</td><td>${canPerform('edit-book')?`<button class="btn btn-secondary btn-small" data-action="edit-book" data-id="${escapeHTML(b.id)}">Sửa</button>`:''}${canPerform('delete-book')?` <button class="btn btn-ghost btn-small" data-action="delete-book" data-id="${escapeHTML(b.id)}">Xóa</button>`:''}${!canPerform('edit-book')&&!canPerform('delete-book')?'<span class="muted">Chỉ xem</span>':''}</td></tr>`).join('');
+  const buttons=Array.from({length:totalPages},(_,i)=>`<button class="page-number ${catalogPage===i+1?'active':''}" data-action="catalog-page" data-page="${i+1}">${i+1}</button>`).join('');
+  const pagination=totalPages>1?`<nav class="pagination" aria-label="Phân trang danh mục"><button class="page-number" data-action="catalog-page" data-page="${Math.max(1,catalogPage-1)}" ${catalogPage===1?'disabled':''}>‹</button>${buttons}<button class="page-number" data-action="catalog-page" data-page="${Math.min(totalPages,catalogPage+1)}" ${catalogPage===totalPages?'disabled':''}>›</button></nav>`:'';
+  return `<div class="book-results-heading"><span>Hiển thị ${matches.length?start+1:0}–${Math.min(start+BOOKS_PER_PAGE,matches.length)} trong ${matches.length} đầu sách</span><span>Trang ${catalogPage}/${totalPages} · ${BOOKS_PER_PAGE} sách/trang</span></div><div class="table-wrap"><table id="catalog-table"><thead><tr><th>Mã sách</th><th>Tên sách</th><th>Tác giả</th><th>Nhà xuất bản</th><th>Giá nhập</th><th>Tồn kho</th><th>Vị trí kệ</th><th>Thao tác</th></tr></thead><tbody>${rows||'<tr><td colspan="8">Không tìm thấy đầu sách phù hợp.</td></tr>'}</tbody></table></div>${pagination}`;
+}
+function renderCatalog(){
+  return pageHeading('Danh mục sách','Quản lý thông tin đầu sách. Không xóa đầu sách còn tồn kho hoặc đã phát sinh giao dịch.',canPerform('add-book')?`<button class="btn btn-primary" data-action="add-book">＋ Thêm đầu sách</button>`:'')+panel('Danh sách đầu sách','Tìm theo mã sách, tên sách, tác giả, thể loại hoặc nhà xuất bản. Mỗi trang hiển thị tối đa 10 ảnh bìa.',`<div class="toolbar"><div class="toolbar-left"><div class="search-box"><span>⌕</span><input data-filter="catalog" value="${escapeHTML(catalogQuery)}" placeholder="Tìm tên sách, mã sách, tác giả, thể loại..." /></div></div><div class="toolbar-right"><span class="muted">${state.books.length} đầu sách</span></div></div><div id="catalog-results">${renderCatalogResults()}</div>`);
+}
+
+function lineRow(kind,index){
+  const isReturn=kind==='return';
+  return `<div class="line-row" data-line-row="${kind}"><div class="field"><label>Sách</label><select name="${kind}Book" required>${bookOptions()}</select></div><div class="field"><label>Số lượng</label><input name="${kind}Qty" type="number" min="1" step="1" value="1" required /></div><div class="field"><label>${isReturn?'Tình trạng':'Đơn giá nhập (VNĐ)'}</label>${isReturn?`<select name="returnCondition"><option value="good">Bình thường</option><option value="worn">Trầy xước / hư hỏng nhẹ</option></select>`:`<input name="${kind}Cost" type="number" min="1" step="1000" value="${state.books[0]?.costPrice||10000}" required />`}</div><button class="remove-line" type="button" data-action="remove-line" title="Xóa dòng" aria-label="Xóa dòng sách">×</button>${kind==='import'?'<small class="entry-line-hint" data-entry-line-hint>Chọn đầu sách để xem thành tiền của dòng nhập.</small>':''}</div>`;
+}
+function saleLineRow(){
+  return `<div class="sale-line-wrap" data-line-row="sale"><div class="line-row"><div class="field"><label>Sách bán</label><select name="saleBook" required>${bookOptions()}</select></div><div class="field"><label>Số lượng bán</label><input name="saleQty" type="number" min="1" step="1" value="1" required /></div><div class="field"><label>Đơn giá bán (VNĐ)</label><input class="readonly-price" data-sale-unit-price value="Chọn sách..." readonly /></div><button class="remove-line" type="button" data-action="remove-line" title="Xóa dòng" aria-label="Xóa dòng sách">×</button></div><small class="sale-stock-hint" data-stock-hint aria-live="polite">Chọn sách để xem số lượng tồn hiện tại và số lượng còn lại sau bán.</small></div>`;
+}
+function refreshSaleStockHints(form){
+  if(!form)return;
+  form.querySelectorAll('[data-line-row="sale"]').forEach(row=>{
+    const b=bookById(row.querySelector('[name="saleBook"]')?.value);
+    const qty=Number(row.querySelector('[name="saleQty"]')?.value||0);
+    const hint=row.querySelector('[data-stock-hint]');
+    if(!hint)return;
+    if(!b){hint.textContent='Chọn sách để xem số lượng tồn hiện tại và số lượng còn lại sau bán.';hint.className='sale-stock-hint';return;}
+    const after=b.stock-qty;const customer=customerById(form.elements.customerId?.value);const rate=effectiveDiscount(b.id,customer);const base=sellingPrice(b);const net=Math.round(base*(1-rate/100));
+    const priceInput=row.querySelector('[data-sale-unit-price]');if(priceInput)priceInput.value=money(base);
+    hint.innerHTML=`Mã <b>${escapeHTML(b.id)}</b> · ${escapeHTML(b.name)} · ${escapeHTML(b.category)} · Giá nhập: <b>${money(b.costPrice)}</b> · Giá bán: <b>${money(base)}</b> · Ưu đãi: <b>${rate}%</b> · Đơn giá sau ưu đãi: <b>${money(net)}</b> · Tồn hiện tại: <b>${num(b.stock)}</b> · Số lượng bán: <b>${num(qty)}</b> · Dự kiến còn: <b>${num(after)}</b> (tối thiểu ${num(state.settings.minStockAfterSale)} quyển).`;
+    hint.className=`sale-stock-hint ${after<state.settings.minStockAfterSale?'is-warning':'is-ok'}`;
+  });
+}
+function refreshSaleCustomerInfo(form){
+  const c=customerById(form?.elements.customerId?.value);
+  const target=document.getElementById('sale-customer-info');
+  if(target)target.innerHTML=c?`<div class="result-line"><span>Khách hàng</span><strong>${escapeHTML(c.name)} · ${escapeHTML(c.phone||'')}</strong></div><div class="result-line"><span>Công nợ hiện tại</span><strong>${money(c.debt)}</strong></div><div class="result-line"><span>Còn có thể ghi nợ theo ngưỡng</span><strong>${money(Math.max(0,state.settings.maxDebt-c.debt))}</strong></div>`:'Chọn khách hàng để xem thông tin liên quan và công nợ hiện tại.';
+}
+function renderImport(){
+  const body=`<form data-form="import"><div class="form-grid">${field('Ngày nhập','date','date',todayISO())}<div class="field"><label>Nhà cung cấp</label><select name="supplier" required>${supplierOptions()}</select></div><div class="field"><label>Người lập phiếu</label><input value="${escapeHTML(activeUser()?.name||'')}" readonly /></div></div><div class="section-label">Danh sách sách nhập</div><div id="import-lines" class="line-items">${lineRow('import',0)}</div><button class="btn btn-secondary btn-small" type="button" data-action="add-import-line">＋ Thêm dòng sách</button><div class="notice info">Theo QĐ1: số lượng nhập tối thiểu ${state.settings.minImportQty} quyển cho mỗi đầu sách; tồn kho trước khi nhập phải nhỏ hơn ${state.settings.maxStockBeforeImport} quyển.</div>${entryActions('Lưu phiếu nhập',`<button type="button" class="btn btn-secondary" data-action="calculate-import">Tính tiền</button>`)}</form>`;
+  const result=`<div class="result-card"><h3>Thông tin kết quả</h3><div class="result-line"><span>Số dòng sách</span><strong id="import-count">1 dòng</strong></div><div class="result-line"><span>Tổng số lượng nhập</span><strong id="import-qty">1 quyển</strong></div><div class="result-total"><span>Tổng cộng</span><strong id="import-total">${money(0)}</strong></div><p class="form-hint">Thành tiền từng dòng = Số lượng × Đơn giá nhập. Tồn kho được cập nhật sau khi lưu thành công.</p></div>`;
+  return pageHeading('Lập phiếu nhập sách','Nhập sách từ nhà cung cấp và cập nhật tồn kho.')+`<div class="form-layout">${panel('Thông tin phiếu nhập','Dấu * thể hiện trường bắt buộc; người lập phiếu được lấy từ tài khoản đăng nhập.',body)}${panel('Kết quả tính toán','Tự động tính theo thông tin đã nhập.',result)}</div>`;
+}
+function renderSales(){
+  const body=`<form data-form="sale"><div class="form-grid">${field('Ngày lập','date','date',todayISO())}<div class="field"><label>Khách hàng</label><select name="customerId" required>${customerOptions()}</select></div></div><div id="sale-customer-info" class="context-info">Chọn khách hàng để xem thông tin liên quan và công nợ hiện tại.</div><div class="section-label">Danh sách sách bán</div><div id="sale-lines" class="line-items">${saleLineRow()}</div><button class="btn btn-secondary btn-small" type="button" data-action="add-sale-line">＋ Thêm sách</button><div class="form-grid" style="margin-top:16px">${field('Số tiền khách thanh toán (VNĐ)','paid','number',0,{min:0,step:1,hint:'Nhập số tiền khách thực trả; hệ thống tính tiền thừa hoặc công nợ.'})}</div><div class="notice info">Giá bán = ${Math.round(state.settings.salePriceFactor*100)}% giá nhập; tồn sau bán phải còn ít nhất ${state.settings.minStockAfterSale} quyển; công nợ tối đa ${money(state.settings.maxDebt)}.</div>${entryActions('Lưu & lập hóa đơn',`<button type="button" class="btn btn-secondary" data-action="calculate-sale">Tính hóa đơn</button>`)}</form>`;
+  const result=`<div class="result-card"><h3>Thông tin kết quả</h3><div class="result-line"><span>Tạm tính</span><strong id="sale-subtotal">${money(0)}</strong></div><div class="result-line"><span>Giảm giá</span><strong id="sale-discount">${money(0)}</strong></div><div class="result-line"><span>Tổng thanh toán</span><strong id="sale-total">${money(0)}</strong></div><div class="result-line"><span>Tiền khách đưa</span><strong id="sale-paid">${money(0)}</strong></div><div class="result-total"><span>Còn nợ / Tiền thừa</span><strong id="sale-balance">${money(0)}</strong></div><p class="form-hint" id="sale-benefit">Chọn khách hàng và sách để xem ưu đãi.</p></div>`;
+  return pageHeading('Lập hóa đơn bán sách','Nhân viên có thể xem tồn sách và công nợ khách hàng ngay trên màn hình lập hóa đơn.')+`<div class="form-layout">${panel('Thông tin hóa đơn','Thông tin nhập liệu và bán sách.',body)}${panel('Kết quả tính toán','Thông tin kết quả được cập nhật theo các dòng sách.',result)}</div>`;
+}
+function renderReceipt(){
+  const body=`<form data-form="receipt"><div class="form-grid">${field('Ngày thu tiền','date','date',todayISO())}<div class="field"><label>Khách hàng</label><select name="customerId" id="receipt-customer" required>${customerOptions()}</select></div>${field('Số tiền thu (VNĐ)','amount','number','',{min:1,step:1,placeholder:'Nhập số tiền > 0',extra:'inputmode="numeric" onkeydown="if([\'-\',\'+\',\'e\',\'E\'].includes(event.key))event.preventDefault()"'})}</div><div id="receipt-customer-context" class="context-info">Chọn khách hàng để xem số nợ hiện tại trước khi nhập khoản thu.</div><div class="notice info">Theo QĐ3: số tiền thu phải lớn hơn 0 và không vượt quá số tiền khách hàng đang nợ khi quy tắc giới hạn thu nợ được bật.</div>${entryActions('Lưu phiếu thu')}</form>`;
+  const result=`<div class="result-card"><h3>Công nợ khách hàng</h3><div class="result-line"><span>Nợ trước thu</span><strong id="debt-before">${money(0)}</strong></div><div class="result-line"><span>Số tiền thu</span><strong id="debt-amount">${money(0)}</strong></div><div class="result-total"><span>Nợ còn lại</span><strong id="debt-after">${money(0)}</strong></div><p class="form-hint">Số nợ sau thu = Nợ trước thu − Số tiền thu.</p></div>`;
+  return pageHeading('Lập phiếu thu tiền nợ','Ghi nhận tiền khách thanh toán và cập nhật công nợ.')+`<div class="form-layout">${panel('Thông tin phiếu thu','Chọn khách hàng để xem công nợ trước khi nhập số tiền.',body)}${panel('Kết quả','Số nợ được hiển thị trước và sau khi thu.',result)}</div>`;
+}
+function renderReturns(){
+  const invoiceOptions=`<option value="">Chọn hóa đơn mua...</option>`+state.invoices.map(i=>`<option value="${i.id}">${i.id} · ${dateVN(i.date)} · ${escapeHTML(customerById(i.customerId)?.name||'')}</option>`).join('');
+  const body=`<form data-form="return"><div class="form-grid">${field('Ngày lập','date','date',todayISO())}<div class="field"><label>Loại nghiệp vụ</label><select name="kind" required><option value="return">Trả sách</option><option value="exchange">Đổi sách</option></select></div><div class="field span-2"><label>Hóa đơn mua</label><select name="invoiceId" required>${invoiceOptions}</select></div></div><div id="return-invoice-context" class="context-info">Chọn hóa đơn để xác định khách hàng, ngày mua và các sách còn đủ điều kiện đổi/trả.</div><div class="section-label">Sách khách trả</div><div class="form-grid">${field('Sách trên hóa đơn','oldBook','select','',{options:'<option value="">Chọn hóa đơn trước...</option>'})}${field('Số lượng trả','qty','number',1,{min:1})}<div class="field"><label>Tình trạng sách</label><select name="condition"><option value="good">Bình thường</option><option value="worn">Trầy xước / hư hỏng nhẹ</option></select></div><div class="field"><label>Sách đổi sang (chỉ khi đổi)</label><select name="newBook">${bookOptions()}</select></div>${field('Số lượng sách mới','newQty','number',1,{min:1})}</div><div id="return-book-context" class="context-info">Chọn sách trên hóa đơn để xem thể loại, số lượng còn được đổi/trả và giá trị tương ứng.</div><div class="notice info">Theo QĐ4: chỉ đổi/trả trong ${state.settings.returnDays} ngày kể từ ngày mua; số lượng trả không vượt số lượng đã mua; sách hư hỏng nhẹ bị khấu trừ ${state.settings.wearFeeRate}%; sách mới khi đổi phải còn tồn tối thiểu ${state.settings.minStockAfterExchange} quyển sau giao dịch.</div>${entryActions('Lưu phiếu đổi / trả',`<button type="button" class="btn btn-secondary" data-action="calculate-return">Tính đổi / trả</button>`)}</form>`;
+  const result=`<div class="result-card"><h3>Kết quả đổi / trả</h3><div class="result-line"><span>Giá trị sách trả</span><strong id="return-value">${money(0)}</strong></div><div class="result-line"><span>Phí hao mòn</span><strong id="return-fee">${money(0)}</strong></div><div class="result-line"><span>Giá trị sách mới</span><strong id="exchange-value">${money(0)}</strong></div><div class="result-total"><span>Khách trả thêm / được hoàn</span><strong id="return-balance">${money(0)}</strong></div></div>`;
+  return pageHeading('Lập phiếu đổi / trả sách','Kiểm tra hóa đơn gốc, thời hạn và số lượng sách được trả.')+`<div class="form-layout">${panel('Thông tin đổi / trả','Thông tin hóa đơn gốc giúp kiểm tra điều kiện trước khi lưu.',body)}${panel('Kết quả tính toán','Giá trị hoàn trả, phí hao mòn và chênh lệch.',result)}</div>`;
+}
+function renderMembers(){
+  const body=`<form data-form="member"><div class="form-grid">${field('Ngày lập thẻ','date','date',todayISO())}<div class="field"><label>Khách hàng</label><select name="customerId" required>${customerOptions()}</select></div><div class="field"><label>Hạng thẻ</label><select name="tier" required><option value="0">Hạng 1 · Giảm 5%</option><option value="1">Hạng 2 · Giảm 10%</option><option value="2">Hạng 3 · Giảm 20%</option></select></div><div class="field"><label>Thời hạn</label><select name="duration" required><option value="month">Thẻ tháng</option><option value="year">Thẻ năm (ưu đãi 10%)</option></select></div></div><div class="notice info">Theo QĐ5: mức giảm ${state.settings.memberDiscounts.join('% · ')}%; phí tháng lần lượt ${state.settings.memberMonthlyFees.map(money).join(' · ')}. Phí thẻ năm được giảm ${state.settings.annualFeeDiscount}% so với 12 tháng.</div>${entryActions('Đăng ký thẻ')}</form>`;
+  const table=state.memberships.slice().reverse().map(m=>`<tr><td class="td-main">${m.id}</td><td>${escapeHTML(customerById(m.customerId)?.name||'')}</td><td>Hạng ${m.tier+1} · ${m.discount}%</td><td>${m.duration==='year'?'Thẻ năm':'Thẻ tháng'}</td><td>${money(m.fee)}</td><td>${dateVN(m.expires)}</td></tr>`).join('');
+  return pageHeading('Đăng ký thẻ thành viên','Tạo thẻ tháng hoặc thẻ năm; ưu đãi có hiệu lực khi thẻ còn hạn.')+`<div class="form-layout">${panel('Thông tin thẻ','Chọn khách hàng, hạng thẻ và thời hạn.',body)}${panel('Bảng giá thẻ','Mức ưu đãi và phí đăng ký.',`<div class="result-line"><span>Hạng 1</span><strong>${state.settings.memberDiscounts[0]}% · ${money(state.settings.memberMonthlyFees[0])}/tháng</strong></div><div class="result-line"><span>Hạng 2</span><strong>${state.settings.memberDiscounts[1]}% · ${money(state.settings.memberMonthlyFees[1])}/tháng</strong></div><div class="result-line"><span>Hạng 3</span><strong>${state.settings.memberDiscounts[2]}% · ${money(state.settings.memberMonthlyFees[2])}/tháng</strong></div><div class="notice success">Thẻ năm: tổng phí 12 tháng sau khi giảm ${state.settings.annualFeeDiscount}%.</div>`)}</div>${panel('Thẻ đã đăng ký','Lịch sử lập thẻ trong dữ liệu demo.',`<div class="table-wrap"><table><thead><tr><th>Mã thẻ</th><th>Khách hàng</th><th>Hạng</th><th>Thời hạn</th><th>Phí đăng ký</th><th>Ngày hết hạn</th></tr></thead><tbody>${table||'<tr><td colspan="6">Chưa có thẻ thành viên.</td></tr>'}</tbody></table></div>`)}`;
+}
+function renderPromotions(){
+  const body=`<form data-form="promotion"><div class="form-grid">${field('Tên chương trình','name')}${field('Mức giảm (%)','discount','number',5,{min:0,max:100,step:.5})}${field('Ngày bắt đầu','start','date',todayISO())}${field('Ngày kết thúc','end','date',todayISO())}${field('Điều kiện áp dụng','condition')}<div class="field"><label>Phạm vi</label><select name="scope" required><option value="all">Toàn bộ sách</option><option value="selected">Chọn một số đầu sách</option></select></div></div><div class="field" id="promo-books-field" style="margin-top:13px"><label>Sách áp dụng (có thể chọn nhiều)</label><select name="bookIds" multiple size="5">${state.books.map(b=>`<option value="${b.id}">${b.id} · ${escapeHTML(b.name)}</option>`).join('')}</select><small>Trường này chỉ bắt buộc khi chọn phạm vi một số đầu sách.</small></div><div class="notice info">Ngày kết thúc phải lớn hơn hoặc bằng ngày bắt đầu; chương trình có thể áp dụng toàn bộ danh mục hoặc một số đầu sách được chọn.</div>${entryActions('Lưu chương trình')}</form>`;
+  const rows=state.promotions.slice().reverse().map(p=>`<tr><td class="td-main">${p.id}</td><td>${escapeHTML(p.name)}</td><td>${dateVN(p.start)} – ${dateVN(p.end)}</td><td>${p.discount}%</td><td>${p.allBooks?'Toàn bộ sách':`${p.bookIds?.length||0} đầu sách`}</td><td>${p.end>=todayISO()?statusBadge('Còn hiệu lực','success'):statusBadge('Đã kết thúc','warning')}</td></tr>`).join('');
+  return pageHeading('Lập chương trình khuyến mãi','Thiết lập thời gian, điều kiện, mức giảm và sách được áp dụng.')+panel('Thông tin chương trình','Thông tin chương trình và điều kiện áp dụng.',body)+panel('Danh sách chương trình','Theo dõi phạm vi và trạng thái hiệu lực.',`<div class="table-wrap"><table><thead><tr><th>Mã</th><th>Tên chương trình</th><th>Thời gian</th><th>Giảm giá</th><th>Phạm vi</th><th>Trạng thái</th></tr></thead><tbody>${rows||'<tr><td colspan="6">Chưa có chương trình.</td></tr>'}</tbody></table></div>`);
+}
+function renderMarkdown(){
+  const body=`<form data-form="markdown"><div class="form-grid">${field('Ngày lập','date','date',todayISO())}${field('Lý do giảm giá / xuất hủy','reason')}${field('Khách hàng (nếu bán cho khách cụ thể)','customerId','select','',{required:false,options:`<option value="">Không chọn khách hàng</option>${state.customers.map(c=>`<option value="${c.id}">${c.id} · ${escapeHTML(c.name)}</option>`).join('')}`})}${field('Sách','bookId','select','',{options:bookOptions()})}${field('Số lượng giảm giá','qty','number',1,{min:1,max:state.settings.maxMarkdownQty})}${field('Mức độ hư hỏng (%)','damage','number',25,{min:0,max:100})}</div><div class="notice info">Hư hỏng từ 50% trở lên giảm ${state.settings.damagedAtLeast50Discount}%; dưới 50% giảm ${state.settings.damagedBelow50Discount}%. Tồn kho chỉ giảm sau khi lưu phiếu.</div>${entryActions('Lưu danh sách giảm giá',`<button type="button" class="btn btn-secondary" data-action="calculate-markdown">Tính giá</button>`)}</form>`;
+  const result=`<div class="result-card"><h3>Kết quả tính giảm giá</h3><div class="result-line"><span>Giá bán trước giảm / quyển</span><strong id="markdown-base">${money(0)}</strong></div><div class="result-line"><span>Tỷ lệ giảm theo tình trạng</span><strong id="markdown-rate">—</strong></div><div class="result-line"><span>Số tiền giảm / quyển</span><strong id="markdown-discount">${money(0)}</strong></div><div class="result-line"><span>Đơn giá sau giảm / quyển</span><strong id="markdown-final">${money(0)}</strong></div><div class="result-total"><span>Thành tiền sau giảm</span><strong id="markdown-total">${money(0)}</strong></div><p class="form-hint">Tổng tiền giảm = số tiền giảm trên mỗi quyển × số lượng.</p><div class="result-line"><span>Tổng tiền được giảm</span><strong id="markdown-saving">${money(0)}</strong></div></div>`;
+  const rows=state.markdowns.slice().reverse().map(m=>`<tr><td>${m.id}</td><td>${dateVN(m.date)}</td><td>${escapeHTML(bookById(m.bookId)?.name||'')}</td><td>${m.qty}</td><td>${m.damage}%</td><td>${m.discountRate}%</td><td>${money(m.finalUnitPrice)}</td><td>${money(m.total)}</td></tr>`).join('');
+  return pageHeading('Sách giảm giá','Ghi nhận sách hư hỏng và giá bán giảm theo mức độ hư hỏng.')+`<div class="form-layout">${panel('Thông tin giảm giá','Nhập đầy đủ đầu sách, số lượng, mức độ hư hỏng và lý do.',body)}${panel('Kết quả tính toán','Đơn giá và thành tiền sau giảm được cập nhật ngay.',result)}</div>`+panel('Lịch sử sách giảm giá','Các phiếu đã ghi nhận trong hệ thống.',`<div class="table-wrap"><table><thead><tr><th>Mã phiếu</th><th>Ngày</th><th>Sách</th><th>Số lượng</th><th>Hư hỏng</th><th>Giảm giá</th><th>Giá bán</th><th>Thành tiền</th></tr></thead><tbody>${rows||'<tr><td colspan="8">Chưa có phiếu giảm giá.</td></tr>'}</tbody></table></div>`);
+}
+function filteredBooks(){
+  const nameQuery=(document.getElementById('lookup-book-search')?.value||lookupBookQuery).trim().toLocaleLowerCase('vi-VN');
+  const authorQuery=(document.getElementById('lookup-book-author')?.value||'').trim().toLocaleLowerCase('vi-VN');
+  const publisherQuery=(document.getElementById('lookup-book-publisher')?.value||'').trim().toLocaleLowerCase('vi-VN');
+  const category=document.getElementById('lookup-book-category')?.value||'';
+  return state.books.filter(book=>{
+    const nameHit=!nameQuery||[book.id,book.name].join(' ').toLocaleLowerCase('vi-VN').includes(nameQuery);
+    const authorHit=!authorQuery||String(book.author||'').toLocaleLowerCase('vi-VN').includes(authorQuery);
+    const publisherHit=!publisherQuery||String(book.publisher||'').toLocaleLowerCase('vi-VN').includes(publisherQuery);
+    return nameHit&&authorHit&&publisherHit&&(!category||book.category===category);
+  });
+}
+function renderLookupBookResults(){
+  const matches=filteredBooks();
+  const totalPages=Math.max(1,Math.ceil(matches.length/BOOKS_PER_PAGE));
+  lookupBookPage=Math.min(Math.max(1,lookupBookPage),totalPages);
+  state.ui.lookupBookPage=lookupBookPage;
+  state.ui.lookupBookQuery=lookupBookQuery;
+  const start=(lookupBookPage-1)*BOOKS_PER_PAGE;
+  const visible=matches.slice(start,start+BOOKS_PER_PAGE);
+  const cards=visible.map(book=>`<article class="lookup-book-card">
+    <button class="book-cover-button" type="button" data-action="view-book" data-id="${book.id}" aria-label="Xem chi tiết ${escapeHTML(book.name)}">
+      <img class="lookup-book-cover" src="${escapeHTML(bookCover(book))}" alt="Bìa sách ${escapeHTML(book.name)}" width="150" height="225" loading="lazy" decoding="async" />
+    </button>
+    <div class="lookup-book-info"><span class="book-category-pill">${escapeHTML(book.category)}</span><small class="lookup-book-code">Mã: ${escapeHTML(book.id)}</small><h3>${escapeHTML(book.name)}</h3><p>${escapeHTML(book.author)}</p><small>${escapeHTML(book.publisher)}</small>
+      <div class="lookup-book-meta"><div class="lookup-book-prices"><b>Giá nhập: ${money(book.costPrice)}</b><b>Giá bán: ${money(sellingPrice(book))}</b></div>${statusBadge(`${num(book.stock)} quyển`,book.stock<=state.settings.minStockAfterSale?'warning':'success')}</div><small class="lookup-book-location">Vị trí kệ: ${escapeHTML(book.location||'Chưa cập nhật')}</small>
+      <button class="btn btn-secondary btn-small book-detail-button" data-action="view-book" data-id="${book.id}">Xem chi tiết</button>
+    </div>
+  </article>`).join('');
+  const pageButtons=Array.from({length:totalPages},(_,i)=>`<button class="page-number ${lookupBookPage===i+1?'active':''}" data-action="book-page" data-page="${i+1}" aria-current="${lookupBookPage===i+1?'page':'false'}">${i+1}</button>`).join('');
+  const pagination=totalPages>1?`<nav class="pagination" aria-label="Phân trang sách"><button class="page-number" data-action="book-page" data-page="${Math.max(1,lookupBookPage-1)}" ${lookupBookPage===1?'disabled':''}>‹</button>${pageButtons}<button class="page-number" data-action="book-page" data-page="${Math.min(totalPages,lookupBookPage+1)}" ${lookupBookPage===totalPages?'disabled':''}>›</button></nav>`:'';
+  return `<div class="book-results-heading"><span>Hiển thị ${matches.length?start+1:0}–${Math.min(start+BOOKS_PER_PAGE,matches.length)} trong ${num(matches.length)} đầu sách</span><span>Trang ${lookupBookPage}/${totalPages} · ${BOOKS_PER_PAGE} sách/trang</span></div>
+    <div class="lookup-book-grid">${cards||emptyState('Không tìm thấy sách phù hợp với điều kiện tra cứu.')}</div>${pagination}`;
+}
+function renderLookupBooks(){
+  const categories=[...new Set(state.books.map(book=>book.category))].sort((a,b)=>a.localeCompare(b,'vi'));
+  const categoryOptions=`<option value="">Tất cả thể loại</option>${categories.map(category=>`<option value="${escapeHTML(category)}">${escapeHTML(category)}</option>`).join('')}`;
+  return pageHeading('Tra cứu sách','')+
+    panel('Điều kiện tra cứu','Có thể kết hợp nhiều tiêu chuẩn hoặc chỉ sử dụng một tiêu chuẩn đang nhớ.',
+      `<div class="lookup-criteria"><div class="field"><label for="lookup-book-search">Tên sách hoặc mã sách</label><input id="lookup-book-search" data-filter="lookup-book-search" value="${escapeHTML(lookupBookQuery)}" placeholder="Nhập tên sách hoặc mã sách..." /></div><div class="field"><label for="lookup-book-author">Tác giả</label><input id="lookup-book-author" data-filter="lookup-book-author" placeholder="Nhập tên tác giả..." /></div><div class="field"><label for="lookup-book-category">Thể loại</label><select id="lookup-book-category">${categoryOptions}</select></div><div class="field"><label for="lookup-book-publisher">Nhà xuất bản</label><input id="lookup-book-publisher" data-filter="lookup-book-publisher" placeholder="Nhập nhà xuất bản..." /></div></div>
+      <div id="lookup-book-results">${renderLookupBookResults()}</div>`);
+}
+function bookDetail(id){
+  const book=bookById(id); if(!book)return;
+  const body=`<div class="book-detail-layout"><img class="book-detail-cover" src="${escapeHTML(bookCover(book))}" alt="Bìa ${escapeHTML(book.name)}" width="240" height="360" decoding="async" />
+    <div class="book-detail-copy"><span class="book-category-pill">${escapeHTML(book.category)}</span><h3>${escapeHTML(book.name)}</h3><p class="book-author">${escapeHTML(book.author)}</p>
+      <div class="result-line"><span>Mã sách</span><strong>${escapeHTML(book.id)}</strong></div><div class="result-line"><span>Thể loại</span><strong>${escapeHTML(book.category)}</strong></div><div class="result-line"><span>Tác giả</span><strong>${escapeHTML(book.author)}</strong></div><div class="result-line"><span>Nhà xuất bản</span><strong>${escapeHTML(book.publisher)}</strong></div><div class="result-line"><span>Đơn giá nhập</span><strong>${money(book.costPrice)}</strong></div><div class="result-line"><span>Đơn giá bán (105%)</span><strong>${money(sellingPrice(book))}</strong></div><div class="result-line"><span>Số lượng tồn</span><strong>${num(book.stock)} quyển</strong></div><div class="result-line"><span>Vị trí kệ</span><strong>${escapeHTML(book.location||'Chưa cập nhật')}</strong></div>
+    </div></div>`;
+  openModal('Chi tiết đầu sách',body,`<button class="btn btn-secondary" data-action="close-modal">Đóng</button>`);
+}
+
+function customerSearchFields(customer){
+  let cached=customerSearchIndex.get(customer);
+  if(!cached){cached={id:String(customer.id||'').toLocaleLowerCase('vi-VN'),name:String(customer.name||'').toLocaleLowerCase('vi-VN'),phone:String(customer.phone||'').toLocaleLowerCase('vi-VN')};customerSearchIndex.set(customer,cached);}
+  return cached;
+}
+function renderCustomerLookupResults(){
+  const visibleCustomers=state.role==='customer'?state.customers.filter(c=>c.id===activeUser()?.customerId):state.customers;
+  const idQuery=customerLookupId.trim().toLocaleLowerCase('vi-VN');
+  const nameQuery=customerLookupName.trim().toLocaleLowerCase('vi-VN');
+  const phoneQuery=customerLookupPhone.trim().toLocaleLowerCase('vi-VN');
+  const matches=visibleCustomers.filter(c=>{const f=customerSearchFields(c);return (!idQuery||f.id.includes(idQuery))&&(!nameQuery||f.name.includes(nameQuery))&&(!phoneQuery||f.phone.includes(phoneQuery));});
+  const totalPages=Math.max(1,Math.ceil(matches.length/CUSTOMERS_PER_PAGE));
+  customerLookupPage=Math.min(Math.max(1,customerLookupPage),totalPages);
+  const start=(customerLookupPage-1)*CUSTOMERS_PER_PAGE;
+  const pageRows=matches.slice(start,start+CUSTOMERS_PER_PAGE);
+  const rows=pageRows.map(c=>`<tr data-customer-row><td>${escapeHTML(c.id)}</td><td class="td-main">${escapeHTML(c.name)}</td><td>${escapeHTML(c.birthDate?dateVN(c.birthDate):'—')}</td><td>${escapeHTML(c.phone)}</td><td>${escapeHTML(c.address||'—')}</td><td>${escapeHTML(c.email||'—')}</td><td>${money(c.totalSpent)}</td><td>${c.debt>0?statusBadge(money(c.debt),'warning'):statusBadge('Không nợ','success')}</td><td style="white-space:nowrap"><button class="btn btn-secondary btn-small" data-action="view-customer" data-id="${escapeHTML(c.id)}">Xem chi tiết</button>${canEditCustomer(c.id)?` <button class="btn btn-secondary btn-small" data-action="edit-customer" data-id="${escapeHTML(c.id)}">Sửa</button>`:''}${canPerform('delete-customer')?` <button class="btn btn-ghost btn-small" data-action="delete-customer" data-id="${escapeHTML(c.id)}">Xóa</button>`:''}</td></tr>`).join('');
+  const pages=Array.from({length:totalPages},(_,i)=>`<button class="page-number ${customerLookupPage===i+1?'active':''}" data-action="customer-page" data-page="${i+1}" aria-current="${customerLookupPage===i+1?'page':'false'}">${i+1}</button>`).join('');
+  const pagination=totalPages>1?`<nav class="pagination" aria-label="Phân trang khách hàng"><button class="page-number" data-action="customer-page" data-page="${Math.max(1,customerLookupPage-1)}" ${customerLookupPage===1?'disabled':''}>‹</button>${pages}<button class="page-number" data-action="customer-page" data-page="${Math.min(totalPages,customerLookupPage+1)}" ${customerLookupPage===totalPages?'disabled':''}>›</button></nav>`:'';
+  return `<div class="lookup-result-summary">${matches.length?`Hiển thị ${start+1}–${Math.min(start+CUSTOMERS_PER_PAGE,matches.length)} trong ${num(matches.length)} khách hàng`:'Không tìm thấy khách hàng phù hợp'}</div><div class="table-wrap"><table id="customer-lookup-table"><thead><tr><th>Mã KH</th><th>Họ và tên</th><th>Ngày sinh</th><th>Điện thoại</th><th>Địa chỉ</th><th>Email</th><th>Tổng tiền đã mua</th><th>Công nợ</th><th>Thao tác</th></tr></thead><tbody>${rows||'<tr><td colspan="9">Không có dữ liệu khách hàng.</td></tr>'}</tbody></table></div>${pagination}`;
+}
+function renderMyProfile(){
+  const own=currentCustomer();
+  if(!own){
+    return pageHeading('Thông tin của tôi','Tài khoản hiện tại chưa được liên kết với hồ sơ khách hàng. Vui lòng liên hệ Quản lý.');
+  }
+  const user=activeUser();
+  const membership=activeMembership(own);
+  const invoices=state.invoices.filter(i=>i.customerId===own.id).sort((a,b)=>b.date.localeCompare(a.date)||b.id.localeCompare(a.id));
+  const editable=canEditCustomer(own.id);
+  const editBody=editable
+    ? `<form data-form="customer"><input type="hidden" name="oldId" value="${escapeHTML(own.id)}"><div class="form-grid">${field('Mã khách hàng','id','text',own.id,{required:false,extra:'readonly'})}${field('Họ và tên','name','text',own.name)}${field('Ngày sinh','birthDate','date',own.birthDate||'',{required:false})}${field('Số điện thoại','phone','tel',own.phone,{hint:'Chỉ nhập chữ số, từ 9 đến 11 số (VD: 0901234567).'})}${field('Địa chỉ','address','text',own.address)}${field('Email','email','email',own.email||'',{required:false})}</div><div class="entry-form-footer">${requiredLegend}<div class="form-actions"><button type="reset" class="btn btn-secondary">Hoàn tác</button><button type="submit" class="btn btn-primary">Lưu thông tin cá nhân</button></div></div></form>`
+    : `<div class="customer-detail-grid"><div class="result-line"><span>Mã khách hàng</span><strong>${escapeHTML(own.id)}</strong></div><div class="result-line"><span>Họ và tên</span><strong>${escapeHTML(own.name)}</strong></div><div class="result-line"><span>Ngày sinh</span><strong>${own.birthDate?dateVN(own.birthDate):'Chưa cập nhật'}</strong></div><div class="result-line"><span>Số điện thoại</span><strong>${escapeHTML(own.phone)}</strong></div><div class="result-line"><span>Email</span><strong>${escapeHTML(own.email||'Chưa cập nhật')}</strong></div><div class="result-line"><span>Địa chỉ</span><strong>${escapeHTML(own.address||'Chưa cập nhật')}</strong></div></div><div class="notice info">Quyền tự chỉnh sửa thông tin cá nhân hiện đang tắt. Vui lòng liên hệ Thu ngân hoặc Quản lý nếu cần cập nhật.</div>`;
+  const summaryCard=`<div class="result-card"><h3>Chi tiết hồ sơ hiện tại</h3><div class="result-line"><span>Mã khách hàng</span><strong>${escapeHTML(own.id)}</strong></div><div class="result-line"><span>Tên đăng nhập</span><strong>${escapeHTML(user?.username||'—')}</strong></div><div class="result-line"><span>Vai trò</span><strong>${escapeHTML(getRoleName(state.role))}</strong></div><div class="result-line"><span>Họ và tên</span><strong>${escapeHTML(own.name)}</strong></div><div class="result-line"><span>Ngày sinh</span><strong>${own.birthDate?dateVN(own.birthDate):'Chưa cập nhật'}</strong></div><div class="result-line"><span>Số điện thoại</span><strong>${escapeHTML(own.phone)}</strong></div><div class="result-line"><span>Email</span><strong>${escapeHTML(own.email||'Chưa cập nhật')}</strong></div><div class="result-line"><span>Địa chỉ</span><strong>${escapeHTML(own.address||'Chưa cập nhật')}</strong></div><div class="result-line"><span>Thẻ thành viên</span><strong>${membership?`Giảm ${membership.discount}% (đến ${dateVN(membership.expires)})`:'Chưa có'}</strong></div></div>`;
+  const historyRows=invoices.map(i=>{
+    const lines=i.items.map(it=>{const book=bookById(it.bookId);return `${escapeHTML(book?.name||it.bookId)} · ${escapeHTML(book?.category||'—')} × ${num(it.qty)}`;}).join('<br>');
+    const totalQty=i.items.reduce((s,it)=>s+Number(it.qty||0),0);
+    return `<tr><td class="td-main">${escapeHTML(i.id)}</td><td>${dateVN(i.date)}</td><td>${lines||'—'}</td><td>${num(totalQty)}</td><td>${money(i.total)}</td><td>${money(i.paid||0)}</td><td>${money(i.debt||0)}</td><td><button class="btn btn-secondary btn-small" data-action="view-invoice" data-id="${escapeHTML(i.id)}">Xem chi tiết</button></td></tr>`;
+  }).join('');
+  return pageHeading('Thông tin của tôi','Xem chi tiết hồ sơ cá nhân, chỉnh sửa thông tin liên hệ và theo dõi lịch sử mua hàng của riêng bạn.')+
+    `<div class="stats-grid"><div class="stat-card"><div class="stat-top"><span>Mã khách hàng</span><span class="stat-icon">♙</span></div><div class="stat-value">${escapeHTML(own.id)}</div><div class="stat-foot">Tài khoản: ${escapeHTML(user?.username||'—')}</div></div><div class="stat-card"><div class="stat-top"><span>Tổng tiền đã mua</span><span class="stat-icon">＄</span></div><div class="stat-value">${money(own.totalSpent)}</div><div class="stat-foot">${num(invoices.length)} hóa đơn đã mua</div></div><div class="stat-card"><div class="stat-top"><span>Công nợ hiện tại</span><span class="stat-icon">▤</span></div><div class="stat-value">${money(own.debt)}</div><div class="stat-foot">${own.debt>0?'Cần thanh toán tại quầy':'Không có công nợ'}</div></div><div class="stat-card"><div class="stat-top"><span>Thẻ thành viên</span><span class="stat-icon">☆</span></div><div class="stat-value">${membership?membership.discount+'%':'Chưa có'}</div><div class="stat-foot">${membership?`Hiệu lực đến ${dateVN(membership.expires)}`:'Chưa đăng ký thẻ'}</div></div></div>`+
+    `<div class="form-layout">${panel('Cập nhật thông tin cá nhân','Bạn có thể chỉnh sửa trực tiếp họ tên, ngày sinh, số điện thoại, địa chỉ và email của bản thân.',editBody)}${summaryCard}</div>`+
+    panel('Lịch sử mua hàng của tôi','Chỉ hiển thị các giao dịch thuộc tài khoản của bạn (mới nhất trước).',`<div class="table-wrap"><table><thead><tr><th>Mã hóa đơn</th><th>Ngày mua</th><th>Sách · thể loại · số lượng</th><th>Tổng SL</th><th>Tổng tiền</th><th>Đã thanh toán</th><th>Còn nợ</th><th>Chi tiết</th></tr></thead><tbody>${historyRows||'<tr><td colspan="8">Bạn chưa có hóa đơn mua hàng nào.</td></tr>'}</tbody></table></div>`);
+}
+function renderLookupCustomers(){
+  if(state.role==='customer')return renderMyProfile();
+  const addButton=canAddCustomer()?`<button class="btn btn-primary" data-action="add-customer">＋ Thêm khách hàng</button>`:'';
+ return pageHeading(
+  'Tra cứu khách hàng',
+  '')+
+    panel('Điều kiện tra cứu','Nhập thông tin vào tiêu chí bạn nhớ; có thể để trống các tiêu chí còn lại.',
+      `<div class="lookup-criteria"><div class="field"><label for="customer-lookup-id">Mã khách hàng</label><input id="customer-lookup-id" data-filter="customer-id" value="${escapeHTML(customerLookupId)}" placeholder="VD: KH001" /></div><div class="field"><label for="customer-lookup-name">Họ và tên</label><input id="customer-lookup-name" data-filter="customer-name" value="${escapeHTML(customerLookupName)}" placeholder="Nhập tên khách hàng..." /></div><div class="field"><label for="customer-lookup-phone">Số điện thoại</label><input id="customer-lookup-phone" data-filter="customer-phone" value="${escapeHTML(customerLookupPhone)}" inputmode="numeric" placeholder="Nhập số điện thoại..." /></div><div class="field lookup-filter-action"><label>&nbsp;</label>${addButton}</div></div><div id="customer-lookup-results">${renderCustomerLookupResults()}</div>`);
+}
+function renderInvoiceLookupResults(){
+  const isCust=state.role==='customer';
+  const idQuery=invoiceLookupId.trim().toLocaleLowerCase('vi-VN');
+  const nameQuery=isCust?'':invoiceLookupName.trim().toLocaleLowerCase('vi-VN');
+  const phoneQuery=isCust?'':invoiceLookupPhone.trim().toLocaleLowerCase('vi-VN');
+  const invoices=isCust?state.invoices.filter(i=>i.customerId===activeUser()?.customerId):state.invoices;
+  const matches=invoices.filter(invoice=>{const customer=customerById(invoice.customerId);return (!idQuery||String(invoice.id||'').toLocaleLowerCase('vi-VN').includes(idQuery))&&(!nameQuery||String(customer?.name||'').toLocaleLowerCase('vi-VN').includes(nameQuery))&&(!phoneQuery||String(customer?.phone||'').toLocaleLowerCase('vi-VN').includes(phoneQuery));}).sort((a,b)=>b.date.localeCompare(a.date)||b.id.localeCompare(a.id));
+  const totalPages=Math.max(1,Math.ceil(matches.length/INVOICES_PER_PAGE));invoiceLookupPage=Math.min(Math.max(1,invoiceLookupPage),totalPages);
+  const start=(invoiceLookupPage-1)*INVOICES_PER_PAGE;const visible=matches.slice(start,start+INVOICES_PER_PAGE);
+  const rows=visible.map(invoice=>{const customer=customerById(invoice.customerId);const lines=invoice.items.map(item=>{const book=bookById(item.bookId);return `${escapeHTML(book?.name||item.bookId)} · ${escapeHTML(book?.category||'—')} × ${num(item.qty)}`;}).join('<br>');const qty=invoice.items.reduce((sum,item)=>sum+Number(item.qty||0),0);return `<tr><td class="td-main">${escapeHTML(invoice.id)}</td><td>${dateVN(invoice.date)}</td><td>${escapeHTML(customer?.name||'Khách lẻ')}</td><td>${escapeHTML(customer?.phone||'—')}</td><td>${lines||'—'}</td><td>${num(qty)}</td><td>${money(invoice.total)}</td><td>${money(invoice.paid||0)}</td><td>${money(invoice.debt||0)}</td><td><button class="btn btn-secondary btn-small" data-action="view-invoice" data-id="${escapeHTML(invoice.id)}">Xem chi tiết</button></td></tr>`;}).join('');
+  const pages=Array.from({length:totalPages},(_,i)=>`<button class="page-number ${invoiceLookupPage===i+1?'active':''}" data-action="invoice-page" data-page="${i+1}">${i+1}</button>`).join('');
+  const pagination=totalPages>1?`<nav class="pagination" aria-label="Phân trang hóa đơn"><button class="page-number" data-action="invoice-page" data-page="${Math.max(1,invoiceLookupPage-1)}" ${invoiceLookupPage===1?'disabled':''}>‹</button>${pages}<button class="page-number" data-action="invoice-page" data-page="${Math.min(totalPages,invoiceLookupPage+1)}" ${invoiceLookupPage===totalPages?'disabled':''}>›</button></nav>`:'';
+  return `<div class="lookup-result-summary">${matches.length?`Hiển thị ${start+1}–${Math.min(start+INVOICES_PER_PAGE,matches.length)} trong ${num(matches.length)} hóa đơn`:'Không tìm thấy hóa đơn phù hợp'}</div><div class="table-wrap"><table id="invoice-lookup-table"><thead><tr><th>Mã hóa đơn</th><th>Ngày lập</th><th>Khách hàng</th><th>Điện thoại</th><th>Sách · thể loại · số lượng</th><th>Tổng SL</th><th>Tổng tiền</th><th>Đã trả</th><th>Còn nợ</th><th>Chi tiết</th></tr></thead><tbody>${rows||'<tr><td colspan="10">Không có dữ liệu hóa đơn.</td></tr>'}</tbody></table></div>${pagination}`;
+}
+function renderLookupInvoices(){
+  if(state.role==='customer'){
+    return pageHeading('Hóa đơn của tôi','Xem toàn bộ hóa đơn mua hàng trong tài khoản của bạn. Nhập mã hóa đơn để tìm nhanh.')+
+      panel('Tìm theo mã hóa đơn','Chỉ hiển thị các hóa đơn thuộc tài khoản hiện tại.',
+        `<div class="lookup-criteria"><div class="field"><label for="invoice-lookup-id">Mã hóa đơn</label><input id="invoice-lookup-id" data-filter="invoice-id" value="${escapeHTML(invoiceLookupId)}" placeholder="VD: HD0001" /></div></div><div id="invoice-lookup-results">${renderInvoiceLookupResults()}</div>`);
+  }
+  return pageHeading('Tra cứu hóa đơn','Tìm hóa đơn theo mã hóa đơn hoặc thông tin khách hàng. Chọn một hóa đơn để xem ngày mua, mặt hàng, số lượng và khoản thanh toán.')+
+    panel('Điều kiện tra cứu','Có thể chỉ nhập một tiêu chí hoặc kết hợp mã hóa đơn, họ tên và số điện thoại để thu hẹp kết quả.',
+      `<div class="lookup-criteria lookup-criteria-three"><div class="field"><label for="invoice-lookup-id">Mã hóa đơn</label><input id="invoice-lookup-id" data-filter="invoice-id" value="${escapeHTML(invoiceLookupId)}" placeholder="VD: HD0001" /></div><div class="field"><label for="invoice-lookup-name">Tên khách hàng</label><input id="invoice-lookup-name" data-filter="invoice-name" value="${escapeHTML(invoiceLookupName)}" placeholder="Nhập tên khách hàng..." /></div><div class="field"><label for="invoice-lookup-phone">Số điện thoại</label><input id="invoice-lookup-phone" data-filter="invoice-phone" value="${escapeHTML(invoiceLookupPhone)}" inputmode="numeric" placeholder="Nhập số điện thoại..." /></div></div><div id="invoice-lookup-results">${renderInvoiceLookupResults()}</div>`);
+}
+function renderNotifications(){
+  const rows=state.notifications.map(n=>`<article class="notification-row"><span class="notification-kind ${escapeHTML(n.type||'info')}">${escapeHTML(n.type==='warning'?'Lưu ý':n.type==='success'?'Thành công':n.type==='error'?'Lỗi':'Thông tin')}</span><div class="notification-copy"><strong>${escapeHTML(n.text)}</strong><small>${dateVN(n.date)}</small></div></article>`).join('');
+  return pageHeading('Thông báo','Màn hình thông báo chỉ hiển thị trạng thái và kết quả xử lý; không yêu cầu nhập dữ liệu.')+
+    panel('Thông báo hệ thống','Thông báo mới được hiển thị trước. Các thông báo không làm thay đổi dữ liệu nghiệp vụ.',`${rows||emptyState('Chưa có thông báo nào.')}<div class="notification-actions"><button class="btn btn-secondary" data-action="close-entry">Đóng</button></div>`);
+}
+
+function renderReportStock(){
+  const ym=document.getElementById('report-month')?.value||state.baseMonth;
+  const rows=state.books.map(b=>{
+    const before=state.inventoryMoves.filter(m=>m.bookId===b.id&&m.date<monthStart(ym)).reduce((s,m)=>s+m.qty,0);
+    const moves=state.inventoryMoves.filter(m=>m.bookId===b.id&&inMonth(m.date,ym));
+    const opening=b.openingStock+before;
+    const inbound=moves.filter(m=>m.type==='import').reduce((s,m)=>s+m.qty,0);
+    const netOut=moves.filter(m=>m.type!=='import').reduce((s,m)=>s-m.qty,0);
+    const closing=opening+inbound-netOut;
+    return {b,opening,inbound,outbound:netOut,closing};
+  });
+  const table=rows.map(x=>`<tr><td>${x.b.id}</td><td class="td-main">${escapeHTML(x.b.name)}</td><td>${num(x.opening)}</td><td>${num(x.inbound)}</td><td>${num(x.outbound)}</td><td><b>${num(x.closing)}</b></td></tr>`).join('');
+  return pageHeading('Báo cáo tồn kho','Tổng hợp theo tháng: tồn đầu + phát sinh nhập − phát sinh bán/điều chỉnh = tồn cuối.',`${printButton('In báo cáo')}${exportButton('Xuất CSV')}`)+panel('Báo cáo tồn kho tháng','Chọn thời gian báo cáo.',`<div class="toolbar"><div class="toolbar-left"><div class="field"><label for="report-month">Tháng báo cáo</label><input id="report-month" type="month" value="${ym}" /></div><button class="btn btn-primary" data-action="refresh-report">Xem báo cáo</button></div><span class="panel-tag">${rows.length} đầu sách</span></div><div class="report-meta"><span>Kỳ báo cáo: <b>${escapeHTML(ym)}</b></span><span>Ngày kết xuất: <b>${dateVN(todayISO())}</b></span></div><div class="table-wrap"><table id="report-table"><thead><tr><th>Mã sách</th><th>Tên sách</th><th>Tồn đầu</th><th>Phát sinh nhập</th><th>Phát sinh bán</th><th>Tồn cuối</th></tr></thead><tbody>${table}</tbody></table></div><div class="notice info">Số liệu được tính từ nhật ký nhập, bán, đổi trả và điều chỉnh tồn kho của bản demo.</div>`);
+}
+function renderReportDebt(){
+  const ym=document.getElementById('report-month')?.value||state.baseMonth;
+  const rows=state.customers.map(c=>{
+    const before=state.debtMoves.filter(m=>m.customerId===c.id&&m.date<monthStart(ym)).reduce((s,m)=>s+m.amount,0);
+    const moves=state.debtMoves.filter(m=>m.customerId===c.id&&inMonth(m.date,ym));
+    const opening=c.openingDebt+before;
+    const credit=moves.filter(m=>m.type==='creditSale').reduce((s,m)=>s+m.amount,0);
+    const collected=-moves.filter(m=>m.type==='receipt').reduce((s,m)=>s+m.amount,0);
+    const closing=opening+credit-collected;
+    return {c,opening,credit,collected,closing};
+  });
+  const table=rows.map(x=>`<tr><td>${x.c.id}</td><td class="td-main">${escapeHTML(x.c.name)}</td><td>${money(x.opening)}</td><td>${money(x.credit)}</td><td>${money(x.collected)}</td><td><b>${money(x.closing)}</b></td></tr>`).join('');
+  return pageHeading('Báo cáo công nợ','Theo dõi nợ đầu kỳ, bán chịu, thu tiền và nợ cuối kỳ.',`${printButton('In báo cáo')}${exportButton('Xuất CSV')}`)+panel('Báo cáo công nợ tháng','Chọn tháng và năm cần tổng hợp.',`<div class="toolbar"><div class="toolbar-left"><div class="field"><label for="report-month">Tháng báo cáo</label><input id="report-month" type="month" value="${ym}" /></div><button class="btn btn-primary" data-action="refresh-report">Xem báo cáo</button></div></div><div class="report-meta"><span>Kỳ báo cáo: <b>${escapeHTML(ym)}</b></span><span>Ngày kết xuất: <b>${dateVN(todayISO())}</b></span></div><div class="table-wrap"><table id="report-table"><thead><tr><th>Mã khách hàng</th><th>Khách hàng</th><th>Nợ đầu (VNĐ)</th><th>Phát sinh bán chịu</th><th>Phát sinh thu tiền</th><th>Nợ cuối (VNĐ)</th></tr></thead><tbody>${table}</tbody></table></div>`);
+}
+function renderReportRevenue(){
+  const ym=document.getElementById('report-month')?.value||state.baseMonth;
+  const mode=document.getElementById('revenue-mode')?.value||'daily';
+  const invoices=state.invoices.filter(i=>inMonth(i.date,ym));
+  const total=invoices.reduce((s,i)=>s+Number(i.total||0),0);
+  let rows=[];
+  if(mode==='daily'){
+    const days={};invoices.forEach(i=>{if(!days[i.date])days[i.date]={date:i.date,count:0,revenue:0};days[i.date].count++;days[i.date].revenue+=Number(i.total||0);});
+    rows=Object.values(days).sort((a,b)=>a.date.localeCompare(b.date)).map(x=>({label:dateVN(x.date),count:x.count,revenue:x.revenue,rate:total?x.revenue/total*100:0}));
+  }else{
+    const books={};invoices.forEach(i=>i.items.forEach(it=>{const b=bookById(it.bookId);const key=it.bookId;if(!books[key])books[key]={label:b?.name||key,category:b?.category||'—',qty:0,revenue:0};books[key].qty+=Number(it.qty||0);books[key].revenue+=Number(it.total ?? (it.qty*it.unitPrice) ?? 0);}));
+    rows=Object.values(books).sort((a,b)=>b.revenue-a.revenue).map(x=>({...x,rate:total?x.revenue/total*100:0}));
+  }
+  const table=rows.map((x,i)=>mode==='daily'?`<tr><td>${i+1}</td><td class="td-main">${escapeHTML(x.label)}</td><td>${x.count}</td><td>${money(x.revenue)}</td><td>${x.rate.toFixed(1)}%</td></tr>`:`<tr><td>${i+1}</td><td class="td-main">${escapeHTML(x.label)}</td><td>${escapeHTML(x.category)}</td><td>${num(x.qty)}</td><td>${money(x.revenue)}</td><td>${x.rate.toFixed(1)}%</td></tr>`).join('');
+  const headers=mode==='daily'?'<th>STT</th><th>Ngày</th><th>Số hóa đơn</th><th>Doanh thu</th><th>Tỷ lệ (%)</th>':'<th>STT</th><th>Tên sách</th><th>Thể loại</th><th>Số lượng bán</th><th>Doanh thu</th><th>Tỷ lệ (%)</th>';
+  const cols=mode==='daily'?5:6;
+  return pageHeading('Báo cáo doanh thu','',`${printButton('In báo cáo')}${exportButton('Xuất CSV')}`)+panel('Báo cáo doanh thu','Mặc định là tháng đang chọn; đổi tháng và nhấn “Xem báo cáo” để tra cứu thời gian khác.',`<div class="toolbar"><div class="toolbar-left"><div class="field"><label for="report-month">Tháng báo cáo</label><input id="report-month" type="month" value="${ym}" /></div><div class="field"><label for="revenue-mode">Loại báo cáo</label><select id="revenue-mode"><option value="daily" ${mode==='daily'?'selected':''}>Doanh thu từng ngày</option><option value="book" ${mode==='book'?'selected':''}>Doanh thu từng sách</option></select></div><button class="btn btn-primary" data-action="refresh-report">Xem báo cáo</button></div><span class="panel-tag">Tổng doanh thu: ${money(total)}</span></div><div class="report-meta"><span>Kỳ báo cáo: <b>${escapeHTML(ym)}</b></span><span>Ngày kết xuất: <b>${dateVN(todayISO())}</b></span></div><div class="mini-kpis"><div class="mini-kpi"><small>Số hóa đơn</small><strong>${num(invoices.length)}</strong></div><div class="mini-kpi"><small>Tổng doanh thu</small><strong>${money(total)}</strong></div><div class="mini-kpi"><small>Hình thức</small><strong>${mode==='daily'?'Theo ngày':'Theo sách'}</strong></div></div><div class="table-wrap"><table id="report-table"><thead><tr>${headers}</tr></thead><tbody>${table||`<tr><td colspan="${cols}">Không có hóa đơn trong tháng đã chọn.</td></tr>`}</tbody></table></div><div class="result-total"><span>Tổng doanh thu tháng</span><strong>${money(total)}</strong></div>`);
+}
+function renderUsers(){
+  const rolesMap=getAllRoles();
+  const activeManagers=state.users.filter(u=>u.role==='manager'&&u.active).length;
+  const rows=state.users.map(user=>{
+    const isSelf=user.id===state.currentUserId;
+    const isLastActiveManager=user.role==='manager'&&user.active&&activeManagers<=1;
+    const linked=user.customerId?`${escapeHTML(user.customerId)} · ${escapeHTML(customerById(user.customerId)?.name||'')}`:'—';
+    const actions=isSelf
+      ? `<button class="btn btn-secondary btn-small" data-action="edit-user" data-id="${escapeHTML(user.id)}">Sửa</button> <span class="muted">Đang đăng nhập</span>`
+      : `<button class="btn btn-secondary btn-small" data-action="edit-user" data-id="${escapeHTML(user.id)}">Sửa</button>${isLastActiveManager?' <span class="muted">Admin duy nhất</span>':` <button class="btn btn-secondary btn-small" data-action="toggle-user" data-id="${escapeHTML(user.id)}">${user.active?'Khóa':'Mở khóa'}</button> <button class="btn btn-ghost btn-small" data-action="delete-user" data-id="${escapeHTML(user.id)}">Xóa</button>`}`;
+    return `<tr><td>${escapeHTML(user.id)}</td><td class="td-main">${escapeHTML(user.name)}</td><td>${escapeHTML(user.username)}</td><td>${escapeHTML(getRoleName(user.role))}</td><td>${linked}</td><td>${user.active?statusBadge('Đang hoạt động','success'):statusBadge('Đã khóa','danger')}</td><td style="white-space:nowrap">${actions}</td></tr>`;
+  }).join('');
+
+  const roleOptionsHtml=Object.entries(rolesMap).map(([key,label])=>`<option value="${escapeHTML(key)}">${escapeHTML(label)}</option>`).join('');
+  const createBody=`<form data-form="user"><div class="form-grid">${field('Họ tên','name')}${field('Tên đăng nhập','username')}${field('Mật khẩu','password','password','',{hint:'Tối thiểu 6 ký tự.'})}<div class="field"><label for="new-user-role">Vai trò / Bộ phận</label><select id="new-user-role" name="role" required>${roleOptionsHtml}</select></div><div class="field" id="user-customer-field" hidden><label for="user-customer-id">Liên kết hồ sơ khách hàng</label><select id="user-customer-id" name="customerId">${customerOptions()}</select></div></div>${entryActions('Tạo tài khoản')}</form>`;
+
+  const customRoleBody=`<div class="permission-note"><b>Admin (Quản lý)</b> là quyền cao nhất: luôn giữ toàn quyền hệ thống, không bị giới hạn và là vai trò duy nhất được phân quyền hoặc khóa/mở khóa tài khoản theo yêu cầu cấp trên.</div>
+    <form data-form="custom-role"><div class="form-grid">${field('Mã bộ phận (không dấu)','roleCode','text','',{placeholder:'VD: ketoan'})}${field('Tên bộ phận hiển thị','roleLabel','text','',{placeholder:'VD: Kế toán'})}</div><div class="form-actions"><button type="submit" class="btn btn-primary btn-small">＋ Thêm bộ phận mới</button></div></form>
+    <div class="notice warning">Máy chủ xác thực tài khoản và lưu dữ liệu tập trung. Quyền truy cập từng màn hình và thao tác được hiển thị theo vai trò đã đăng nhập.</div>`;
+
+  const editableRoles=getEditableRoles();
+  if(!editableRoles.includes(selectedPermissionRole))selectedPermissionRole=editableRoles[0]||'cashier';
+  const currentPages=state.rolePermissions[selectedPermissionRole]||[];
+  const roleTabs=`<div class="pill-tabs" style="flex-wrap:wrap;margin-bottom:14px">${editableRoles.map(role=>`<button type="button" class="${selectedPermissionRole===role?'active':''}" data-action="select-perm-role" data-role="${escapeHTML(role)}">${escapeHTML(getRoleName(role))}</button>`).join('')}</div>`;
+  const pageCheckboxes=Object.entries(pageMeta).filter(([key])=>key!=='users').map(([key,[label]])=>{
+    const locked=key==='dashboard';
+    return `<label class="check-row" style="padding:5px 0"><input type="checkbox" name="permPage" value="${escapeHTML(key)}" ${(locked||currentPages.includes(key))?'checked':''} ${locked?'disabled':''}/><span>${escapeHTML(label)}${locked?' (mặc định)':''}</span></label>`;
+  }).join('');
+  const actionCheckboxes=Object.entries(actionLabels).map(([actionKey,label])=>{
+    const allowed=state.actionPermissions[actionKey]||[];
+    return `<label class="check-row" style="padding:5px 0"><input type="checkbox" name="permAction" value="${escapeHTML(actionKey)}" ${allowed.includes(selectedPermissionRole)?'checked':''}/><span>${escapeHTML(label)}</span></label>`;
+  }).join('');
+  const isCustomRole=Object.hasOwn(state.customRoles||{},selectedPermissionRole);
+  const permBody=`${roleTabs}<form data-form="role-permissions"><input type="hidden" name="targetRole" value="${escapeHTML(selectedPermissionRole)}"/><div class="form-grid"><div><div class="section-label" style="margin-top:4px">1. Quyền truy cập màn hình / chức năng</div><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:2px 12px">${pageCheckboxes}</div></div><div><div class="section-label" style="margin-top:4px">2. Quyền thao tác dữ liệu (Thêm / Sửa / Xóa)</div><div>${actionCheckboxes}</div></div></div><div class="notice info">Các thao tác nội bộ của từng màn hình (thêm dòng, tính tiền phiếu nhập/bán/đổi trả/giảm giá) sẽ tự động kích hoạt tương ứng với màn hình bạn cấp ở cột 1.</div><div class="form-actions">${isCustomRole?`<button type="button" class="btn btn-danger" data-action="delete-custom-role" data-role="${escapeHTML(selectedPermissionRole)}">Xóa bộ phận này</button>`:''}<button type="button" class="btn btn-secondary" data-action="reset-permissions">Khôi phục quyền mặc định</button><button type="submit" class="btn btn-primary">Lưu quyền cho ${escapeHTML(getRoleName(selectedPermissionRole))}</button></div></form>`;
+
+  return pageHeading('Người dùng & phân quyền','Admin quản lý tài khoản, khóa/mở khóa tài khoản và tùy chỉnh quyền hạn các bộ phận theo yêu cầu.')+
+    `<div class="form-layout">${panel('Tạo tài khoản','Mỗi tài khoản có tên đăng nhập, mật khẩu và bộ phận riêng.',createBody)}${panel('Bộ phận & nguyên tắc Admin','Admin có thể tạo thêm bộ phận mới rồi cấp quyền chi tiết bên dưới.',customRoleBody,'Quyền cao nhất')}</div>`+
+    panel('Danh sách tài khoản','Admin có thể sửa thông tin, đổi vai trò, khóa/mở khóa hoặc xóa tài khoản (không tự khóa mình hoặc xóa Admin hoạt động duy nhất).',`<div class="table-wrap"><table><thead><tr><th>Mã</th><th>Họ tên</th><th>Tên đăng nhập</th><th>Bộ phận / Vai trò</th><th>Liên kết KH</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table></div>`)+
+    panel('Phân quyền động theo bộ phận','Chọn bộ phận cần điều chỉnh, tích thêm hoặc bỏ bớt quyền rồi bấm Lưu. Thay đổi có hiệu lực ngay.',permBody,'Chỉ Admin');
+}
+function editUserModal(id){
+  if(!isAdmin()){toast('Chỉ Quản lý (Admin) được chỉnh sửa tài khoản.','error');return;}
+  const user=state.users.find(u=>u.id===id);if(!user)return;
+  const isSelf=user.id===state.currentUserId;
+  const activeManagers=state.users.filter(u=>u.role==='manager'&&u.active).length;
+  const lockRole=isSelf||(user.role==='manager'&&user.active&&activeManagers<=1);
+  const roleOpts=Object.entries(getAllRoles()).map(([key,label])=>`<option value="${escapeHTML(key)}" ${user.role===key?'selected':''}>${escapeHTML(label)}</option>`).join('');
+  const body=`<form data-form="edit-user"><input type="hidden" name="id" value="${escapeHTML(user.id)}"/><div class="form-grid">${field('Tên đăng nhập','username','text',user.username,{extra:'readonly'})}${field('Họ tên','name','text',user.name)}${field('Mật khẩu mới (để trống nếu giữ nguyên)','password','password','',{required:false,hint:'Nếu đổi mật khẩu, nhập tối thiểu 6 ký tự.'})}<div class="field"><label for="edit-user-role">Vai trò / Bộ phận</label><select id="edit-user-role" name="role" required ${lockRole?'disabled':''}>${roleOpts}</select>${lockRole?'<input type="hidden" name="role" value="manager"/><small>Không thể hạ quyền tài khoản Admin đang đăng nhập hoặc Admin duy nhất.</small>':''}</div><div class="field span-2" id="edit-user-customer-field" ${user.role==='customer'?'':'hidden'}><label for="edit-user-customer-id">Liên kết hồ sơ khách hàng</label><select id="edit-user-customer-id" name="customerId" ${user.role==='customer'?'required':''}>${customerOptions(user.customerId||'')}</select></div></div>${modalEntryActions('Lưu thay đổi',false)}</form>`;
+  openModal(`Chỉnh sửa tài khoản · ${escapeHTML(user.username)}`,body);
+}
+function handleEditUser(form){
+  if(!isAdmin())throw new Error('Chỉ Quản lý (Admin) được sửa tài khoản.');
+  const d=new FormData(form),id=String(d.get('id')||''),name=String(d.get('name')||'').trim(),password=String(d.get('password')||''),role=String(d.get('role')||''),customerId=String(d.get('customerId')||'');
+  const user=state.users.find(u=>u.id===id);if(!user)throw new Error('Không tìm thấy tài khoản.');
+  if(!name)throw new Error('Vui lòng nhập họ tên.');
+  if(password&&password.length<6)throw new Error('Mật khẩu mới phải có ít nhất 6 ký tự.');
+  if(!Object.hasOwn(getAllRoles(),role))throw new Error('Vai trò không hợp lệ.');
+  const isSelf=user.id===state.currentUserId;
+  const activeManagers=state.users.filter(u=>u.role==='manager'&&u.active).length;
+  if((isSelf||(user.role==='manager'&&user.active&&activeManagers<=1))&&role!=='manager')throw new Error('Không thể đổi vai trò của tài khoản Admin đang đăng nhập hoặc Admin hoạt động duy nhất.');
+  if(role==='customer'&&!customerById(customerId))throw new Error('Vui lòng chọn hồ sơ khách hàng cần liên kết.');
+  user.name=name;user.role=role;
+  if(password)user.password=password;
+  if(role==='customer')user.customerId=customerId; else delete user.customerId;
+  addNotification(`Admin đã cập nhật tài khoản ${user.username} (${getRoleName(user.role)}).`,'info');
+  save();closeModal();toast('Cập nhật tài khoản thành công.');render();
+}
+function handleCustomRole(form){
+  if(!isAdmin())throw new Error('Chỉ Quản lý (Admin) được thêm bộ phận mới.');
+  const d=new FormData(form),code=String(d.get('roleCode')||'').trim().toLowerCase(),label=String(d.get('roleLabel')||'').trim();
+  if(!/^[a-z0-9_-]{2,24}$/.test(code))throw new Error('Mã bộ phận cần 2–24 ký tự gồm chữ thường không dấu, số, gạch dưới hoặc gạch ngang.');
+  if(!label)throw new Error('Vui lòng nhập tên bộ phận.');
+  if(Object.hasOwn(getAllRoles(),code))throw new Error('Mã bộ phận đã tồn tại.');
+  state.customRoles[code]=label;
+  state.rolePermissions[code]=['dashboard','notifications'];
+  selectedPermissionRole=code;
+  addNotification(`Admin đã thêm bộ phận mới: ${label} (${code}).`,'info');
+  save();toast(`Đã thêm bộ phận “${label}”. Hãy cấu hình quyền bên dưới.`);render();
+}
+function handleRolePermissions(form){
+  if(!isAdmin())throw new Error('Chỉ Quản lý (Admin) được thay đổi phân quyền.');
+  const d=new FormData(form),targetRole=String(d.get('targetRole')||'');
+  if(!targetRole||targetRole==='manager'||!Object.hasOwn(getAllRoles(),targetRole))throw new Error('Bộ phận phân quyền không hợp lệ.');
+  const checkedPages=d.getAll('permPage').map(String).filter(p=>p!=='users'&&Object.hasOwn(pageMeta,p));
+  if(!checkedPages.includes('dashboard'))checkedPages.unshift('dashboard');
+  state.rolePermissions[targetRole]=[...new Set(checkedPages)];
+  const checkedActions=new Set(d.getAll('permAction').map(String));
+  Object.keys(actionLabels).forEach(actionKey=>{
+    const current=new Set(state.actionPermissions[actionKey]||[]);
+    if(actionKey!=='edit-own-profile')current.add('manager');
+    if(checkedActions.has(actionKey))current.add(targetRole);
+    else current.delete(targetRole);
+    state.actionPermissions[actionKey]=[...current];
+  });
+  addNotification(`Admin đã cập nhật phân quyền cho bộ phận ${getRoleName(targetRole)}.`,'info');
+  save();toast(`Đã lưu quyền hạn cho ${getRoleName(targetRole)}.`);render();
+}
+
+const bookReferenceInfo={authors:{label:'Tác giả',field:'author',prefix:'TG'},categories:{label:'Thể loại',field:'category',prefix:'TL'},publishers:{label:'Nhà xuất bản',field:'publisher',prefix:'NXB'}};
+function renderBookData(){
+  const section=(type)=>{const info=bookReferenceInfo[type];const rows=state.bookReferences[type].map(item=>{const count=state.books.filter(book=>book[info.field]===item.name).length;return `<tr><td>${escapeHTML(item.id)}</td><td class="td-main">${escapeHTML(item.name)}</td><td>${count} đầu sách</td><td>${canPerform('edit-book-reference')?`<button class="btn btn-secondary btn-small" data-action="edit-book-reference" data-type="${type}" data-id="${escapeHTML(item.id)}">Sửa</button>`:''}${canPerform('delete-book-reference')?` <button class="btn btn-ghost btn-small" data-action="delete-book-reference" data-type="${type}" data-id="${escapeHTML(item.id)}">Xóa</button>`:''}${!canPerform('edit-book-reference')&&!canPerform('delete-book-reference')?'<span class="muted">Chỉ xem</span>':''}</td></tr>`;}).join('');return panel(info.label,`Danh mục ${info.label.toLocaleLowerCase('vi')}. Khi thêm đầu sách, có thể nhập tên mới hoặc chọn một giá trị gợi ý.`,`<div class="reference-panel-head"><span>${state.bookReferences[type].length} mục</span>${canPerform('add-book-reference')?`<button class="btn btn-primary btn-small" data-action="add-book-reference" data-type="${type}">＋ Thêm ${info.label.toLocaleLowerCase('vi')}</button>`:''}</div><div class="table-wrap"><table><thead><tr><th>Mã</th><th>Tên</th><th>Đang dùng</th><th>Thao tác</th></tr></thead><tbody>${rows||'<tr><td colspan="4">Chưa có dữ liệu.</td></tr>'}</tbody></table></div>`);};
+  return pageHeading('Quản lý dữ liệu sách','Quản lý các danh mục tham chiếu được sử dụng trong đầu sách: tác giả, thể loại và nhà xuất bản.')+`<div class="reference-grid">${section('authors')}${section('categories')}${section('publishers')}</div>`;
+}
+function bookReferenceModal(type,id=''){
+  if(!(id?canPerform('edit-book-reference'):canPerform('add-book-reference'))){toast('Tài khoản hiện tại không có quyền quản lý danh mục dữ liệu sách.','error');return;}
+  const info=bookReferenceInfo[type];if(!info)return;
+  const item=state.bookReferences[type].find(entry=>entry.id===id)||{id:uid(info.prefix),name:''};
+  const body=`<form data-form="book-reference"><input type="hidden" name="type" value="${type}"><input type="hidden" name="oldId" value="${escapeHTML(id)}"><div class="form-grid">${field('Mã danh mục','id','text',item.id,{required:!id,extra:id?'readonly':''})}${field(`Tên ${info.label.toLocaleLowerCase('vi')}`,'name','text',item.name)}</div>${modalEntryActions('Lưu',!id)}</form>`;
+  openModal(id?`Sửa ${info.label.toLocaleLowerCase('vi')}`:`Thêm ${info.label.toLocaleLowerCase('vi')}`,body);
+}
+function handleBookReference(form){
+  const dCheck=new FormData(form);if(!(String(dCheck.get('oldId')||'')?canPerform('edit-book-reference'):canPerform('add-book-reference')))throw new Error('Tài khoản hiện tại không có quyền quản lý danh mục dữ liệu sách.');
+  const d=new FormData(form),type=String(d.get('type')||''),info=bookReferenceInfo[type],oldId=String(d.get('oldId')||''),id=String(d.get('id')||'').trim(),name=String(d.get('name')||'').trim();if(!info||!id||!name)throw new Error('Vui lòng nhập mã và tên danh mục.');
+  const list=state.bookReferences[type];if(list.some(item=>item.id.toLowerCase()===id.toLowerCase()&&item.id!==oldId))throw new Error('Mã danh mục đã tồn tại.');if(list.some(item=>item.name.toLocaleLowerCase('vi')===name.toLocaleLowerCase('vi')&&item.id!==oldId))throw new Error('Tên danh mục đã tồn tại.');
+  const current=list.find(item=>item.id===oldId);if(current){const oldName=current.name;current.name=name;state.books.forEach(book=>{if(book[info.field]===oldName)book[info.field]=name;});}else list.push({id,name});
+  save();closeModal();render();toast(current?'Cập nhật danh mục thành công.':'Thêm danh mục thành công.');
+}
+function renderSuppliers(){
+  const rows=state.suppliers.map(supplier=>`<tr><td>${escapeHTML(supplier.id)}</td><td class="td-main">${escapeHTML(supplier.name)}</td><td>${state.importReceipts.filter(receipt=>receipt.supplierId===supplier.id).length} phiếu nhập</td><td>${canPerform('edit-supplier')?`<button class="btn btn-secondary btn-small" data-action="edit-supplier" data-id="${escapeHTML(supplier.id)}">Sửa</button>`:''}${canPerform('delete-supplier')?` <button class="btn btn-ghost btn-small" data-action="delete-supplier" data-id="${escapeHTML(supplier.id)}">Xóa</button>`:''}${!canPerform('edit-supplier')&&!canPerform('delete-supplier')?'<span class="muted">Chỉ xem</span>':''}</td></tr>`).join('');
+  return pageHeading('Quản lý nhà cung cấp','Danh mục nhà cung cấp dùng trong phiếu nhập sách theo cấu trúc NHACUNGCAP của báo cáo.',canPerform('add-supplier')?`<button class="btn btn-primary" data-action="add-supplier">＋ Thêm nhà cung cấp</button>`:'')+panel('Danh sách nhà cung cấp','Không xóa nhà cung cấp đã được sử dụng trong phiếu nhập.',`<div class="table-wrap"><table><thead><tr><th>Mã NCC</th><th>Tên nhà cung cấp</th><th>Số phiếu nhập</th><th>Thao tác</th></tr></thead><tbody>${rows||'<tr><td colspan="4">Chưa có nhà cung cấp.</td></tr>'}</tbody></table></div>`);
+}
+function supplierModal(id=''){
+  if(!(id?canPerform('edit-supplier'):canPerform('add-supplier'))){toast('Tài khoản hiện tại không có quyền quản lý nhà cung cấp.','error');return;}
+  const supplier=state.suppliers.find(item=>item.id===id)||{id:uid('NCC'),name:''};
+  const body=`<form data-form="supplier"><input type="hidden" name="oldId" value="${escapeHTML(id)}"/><div class="form-grid">${field('Mã nhà cung cấp','id','text',supplier.id,{required:!id,extra:id?'readonly':''})}${field('Tên nhà cung cấp','name','text',supplier.name)}</div>${modalEntryActions('Lưu nhà cung cấp',!id)}</form>`;
+  openModal(id?'Sửa nhà cung cấp':'Thêm nhà cung cấp',body);
+}
+function renderStockHistory(){
+  const rows=state.inventoryMoves.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(move=>{
+    const book=bookById(move.bookId);const typeNames={import:'Nhập kho',sale:'Bán sách',return:'Khách trả sách',exchange:'Đổi sách',markdown:'Giảm giá / xuất kho',initial:'Tạo tồn ban đầu'};
+    return `<tr><td>${dateVN(move.date)}</td><td>${escapeHTML(move.ref)}</td><td>${escapeHTML(book?.id||move.bookId)}</td><td>${escapeHTML(book?.name||'')}</td><td>${typeNames[move.type]||escapeHTML(move.type)}</td><td class="${move.qty>=0?'qty-in':'qty-out'}">${move.qty>0?'+':''}${num(move.qty)}</td></tr>`;
+  }).join('');
+  return pageHeading('Nhật ký nhập xuất kho','Màn hình chỉ xem để Quản lý và Giám đốc theo dõi biến động kho.')+panel('Lịch sử biến động tồn kho','Số liệu được tổng hợp từ phiếu nhập, hóa đơn bán, đổi trả và sách giảm giá.',`<div class="table-wrap"><table><thead><tr><th>Ngày</th><th>Mã giao dịch</th><th>Mã sách</th><th>Tên sách</th><th>Nghiệp vụ</th><th>SL thay đổi</th></tr></thead><tbody>${rows||'<tr><td colspan="6">Chưa có biến động tồn kho.</td></tr>'}</tbody></table></div>`);
+}
+function renderSettings(){
+  const s=state.settings;
+  const body=`<form data-form="settings"><div class="section-label">QĐ1 – Nhập sách</div><div class="form-grid">${field('Số lượng nhập tối thiểu / đầu sách','minImportQty','number',s.minImportQty,{min:1})}${field('Tồn kho trước khi nhập phải nhỏ hơn','maxStockBeforeImport','number',s.maxStockBeforeImport,{min:0})}</div><div class="section-label">QĐ2 – Bán sách</div><div class="form-grid">${field('Mức nợ tối đa (VNĐ)','maxDebt','number',s.maxDebt,{min:0,step:1000})}${field('Tồn tối thiểu sau bán','minStockAfterSale','number',s.minStockAfterSale,{min:0})}${field('Tỷ lệ giá bán so với giá nhập (%)','salePriceFactor','number',(s.salePriceFactor*100).toFixed(0),{min:100,step:1})}</div><div class="section-label">QĐ3 – Thu tiền nợ</div><label class="switch-row"><span>Bật quy tắc số tiền thu không vượt quá số nợ</span><input type="checkbox" name="useDebtCollectionRule" ${s.useDebtCollectionRule?'checked':''}></label><div class="section-label">QĐ4 – Đổi / trả sách</div><div class="form-grid">${field('Thời hạn đổi / trả (ngày)','returnDays','number',s.returnDays,{min:0})}${field('Phí hao mòn (%)','wearFeeRate','number',s.wearFeeRate,{min:0,max:100})}${field('Tồn tối thiểu sau khi đổi','minStockAfterExchange','number',s.minStockAfterExchange,{min:0})}</div><div class="section-label">QĐ5 – Thẻ thành viên</div><div class="form-grid">${field('Giảm giá hạng 1 (%)','memberDiscount0','number',s.memberDiscounts[0],{min:0,max:100})}${field('Giảm giá hạng 2 (%)','memberDiscount1','number',s.memberDiscounts[1],{min:0,max:100})}${field('Giảm giá hạng 3 (%)','memberDiscount2','number',s.memberDiscounts[2],{min:0,max:100})}${field('Phí tháng hạng 1 (VNĐ)','memberFee0','number',s.memberMonthlyFees[0],{min:0})}${field('Phí tháng hạng 2 (VNĐ)','memberFee1','number',s.memberMonthlyFees[1],{min:0})}${field('Phí tháng hạng 3 (VNĐ)','memberFee2','number',s.memberMonthlyFees[2],{min:0})}${field('Ưu đãi phí thẻ năm (%)','annualFeeDiscount','number',s.annualFeeDiscount,{min:0,max:100})}</div><div class="section-label">QĐ7 – Sách giảm giá</div><div class="form-grid">${field('Hư hỏng ≥ 50%: tỷ lệ giảm (%)','damagedAtLeast50Discount','number',s.damagedAtLeast50Discount,{min:0,max:100})}${field('Hư hỏng < 50%: tỷ lệ giảm (%)','damagedBelow50Discount','number',s.damagedBelow50Discount,{min:0,max:100})}${field('Số lượng tối đa / đầu sách / lần','maxMarkdownQty','number',s.maxMarkdownQty,{min:1})}</div>${entryActions('Lưu quy định')}</form>`;
+  const adminPanels=isAdmin()?panel('Sao lưu và phục hồi','Xuất toàn bộ dữ liệu hiện tại thành JSON hoặc khôi phục từ tệp đã sao lưu.',`<div class="backup-actions"><button class="btn btn-secondary" data-action="backup-data">Tải bản sao lưu JSON</button><button class="btn btn-secondary" data-action="restore-data">Chọn tệp để phục hồi</button><input type="file" id="restore-file" accept=".json,application/json" hidden></div><p class="form-hint">Nên sao lưu trước khi cập nhật dữ liệu lớn. Phục hồi sẽ thay thế dữ liệu đang lưu trên trình duyệt và yêu cầu đăng nhập lại.</p>`)+panel('Khôi phục dữ liệu demo','Dùng khi cần thực hiện lại các thao tác từ bộ dữ liệu mẫu ban đầu.',`<button class="btn btn-danger" data-action="reset-demo">Khôi phục dữ liệu mẫu</button><p class="form-hint">Thao tác này xóa dữ liệu demo đã thêm trong trình duyệt hiện tại.</p>`):'';
+  return pageHeading('Thay đổi quy định','Điều chỉnh các tham số nghiệp vụ; thay đổi sẽ được dùng trong những lần lập phiếu tiếp theo.')+panel('Bảng tham số hệ thống','Giá trị mặc định được lấy từ báo cáo đồ án, có thể chỉnh trong bản demo.',body)+adminPanels;
+}
+
+function openModal(title,body,footer=''){
+  document.getElementById('modal-root').innerHTML=`<div class="modal-backdrop" data-action="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><div class="modal-header"><h2>${title}</h2><button class="modal-close" data-action="close-modal">×</button></div><div class="modal-body">${body}</div>${footer?`<div class="modal-footer">${footer}</div>`:''}</div></div>`;
+}
+function closeModal(){document.getElementById('modal-root').innerHTML='';}
+function editBookModal(id=''){
+  if(!(id?canPerform('edit-book'):canPerform('add-book'))){toast('Tài khoản hiện tại không có quyền thêm hoặc sửa đầu sách.','error');return;}
+  const b=bookById(id)||{id:`S${String(Math.max(0,...state.books.map(book=>Number(book.id.slice(1))||0))+1).padStart(3,'0')}`,name:'',author:'',category:'',publisher:'',costPrice:0,stock:0,location:'',cover:state.books[0]?.cover||'assets/covers/book-001.webp'};
+  const body=`<form data-form="book"><input type="hidden" name="oldId" value="${escapeHTML(id)}"><div class="form-grid">${field('Mã sách','id','text',b.id,{required:!id,extra:id?'readonly':''})}${field('Tên sách','name','text',b.name)}${field('Tác giả','author','text',b.author,{extra:'list="book-author-options"'})}${field('Thể loại','category','text',b.category,{extra:'list="book-category-options"'})}${field('Nhà xuất bản','publisher','text',b.publisher,{extra:'list="book-publisher-options"'})}${field('Đơn giá nhập (VNĐ)','costPrice','number',b.costPrice,{min:1})}<div class="field"><label>Tồn kho hiện tại</label><input value="${num(b.stock)} quyển" readonly /><small>Tồn kho chỉ thay đổi qua phiếu nhập, hóa đơn bán hoặc đổi trả.</small></div>${field('Vị trí kệ','location','text',b.location)}<div class="field"><label>Ảnh bìa minh họa</label><select name="cover">${state.books.map((book,index)=>`<option value="${escapeHTML(book.cover)}" ${b.cover===book.cover?'selected':''}>Ảnh bìa ${index+1} · ${escapeHTML(book.name)}</option>`).join('')}</select></div></div><datalist id="book-author-options">${state.bookReferences.authors.map(item=>`<option value="${escapeHTML(item.name)}"></option>`).join('')}</datalist><datalist id="book-category-options">${state.bookReferences.categories.map(item=>`<option value="${escapeHTML(item.name)}"></option>`).join('')}</datalist><datalist id="book-publisher-options">${state.bookReferences.publishers.map(item=>`<option value="${escapeHTML(item.name)}"></option>`).join('')}</datalist>${modalEntryActions('Lưu đầu sách',!id)}</form>`;
+  openModal(id?'Chỉnh sửa đầu sách':'Thêm đầu sách',body);
+}
+
+function addCustomerModal(id=''){
+  if(id&&!canEditCustomer(id)){toast('Tài khoản hiện tại không có quyền sửa thông tin khách hàng này.','error');return;}
+  if(!id&&!canPerform('add-customer')){toast('Tài khoản hiện tại không có quyền thêm khách hàng mới.','error');return;}
+  const isSelfEdit=state.role==='customer'&&Boolean(id)&&activeUser()?.customerId===id;
+  const c=customerById(id)||{id:uid('KH'),name:'',birthDate:'',phone:'',address:'',email:''};
+  const body=`<form data-form="customer"><input type="hidden" name="oldId" value="${escapeHTML(id)}"><div class="form-grid">${field('Mã khách hàng','id','text',c.id,{required:!id,extra:id?'readonly':''})}${field('Họ tên','name','text',c.name)}${field('Ngày sinh (bổ sung)','birthDate','date',c.birthDate||'',{required:false})}${field('Số điện thoại','phone','tel',c.phone,{hint:'Chỉ nhập chữ số, ví dụ 0901234567.'})}${field('Địa chỉ','address','text',c.address)}${field('Email','email','email',c.email||'',{required:false})}</div>${modalEntryActions(id?'Lưu thay đổi':'Lưu khách hàng',!id)}</form>`;
+  openModal(isSelfEdit?'Cập nhật thông tin cá nhân':(id?'Chỉnh sửa khách hàng':'Thêm khách hàng'),body);
+}
+function customerDetail(id){
+  if(state.role==='customer'&&activeUser()?.customerId!==id){toast('Bạn chỉ được xem hồ sơ khách hàng của chính mình.','error');return;}
+  const c=customerById(id);if(!c)return;
+  const invoices=state.invoices.filter(i=>i.customerId===id).sort((a,b)=>b.date.localeCompare(a.date));
+  const history=invoices.map(i=>{
+    const lines=i.items.map(it=>`${escapeHTML(bookById(it.bookId)?.name||it.bookId)} · ${escapeHTML(bookById(it.bookId)?.category||'—')} × ${num(it.qty)}`).join('<br>');
+    return `<tr data-action="view-invoice" data-id="${escapeHTML(i.id)}" tabindex="0" title="Chọn để xem chi tiết hóa đơn"><td>${escapeHTML(i.id)}</td><td>${dateVN(i.date)}</td><td>${lines||'—'}</td><td>${i.items.reduce((s,it)=>s+Number(it.qty||0),0)}</td><td>${money(i.total)}</td><td>${money(i.paid||0)}</td><td>${money(i.debt||0)}</td><td><button class="btn btn-secondary btn-small" data-action="view-invoice" data-id="${escapeHTML(i.id)}">Xem chi tiết</button></td></tr>`;
+  }).join('');
+  openModal(`Hồ sơ khách hàng · ${escapeHTML(c.name)}`,`<div class="mini-kpis"><div class="mini-kpi"><small>Tổng tiền mua</small><strong>${money(c.totalSpent)}</strong></div><div class="mini-kpi"><small>Công nợ hiện tại</small><strong>${money(c.debt)}</strong></div><div class="mini-kpi"><small>Thẻ thành viên</small><strong>${activeMembership(c)?activeMembership(c).discount+'%':'Chưa có'}</strong></div></div>
+    <div class="customer-detail-grid"><div class="result-line"><span>Mã khách hàng</span><strong>${escapeHTML(c.id)}</strong></div><div class="result-line"><span>Họ và tên</span><strong>${escapeHTML(c.name)}</strong></div><div class="result-line"><span>Ngày sinh</span><strong>${c.birthDate?dateVN(c.birthDate):'Chưa cập nhật'}</strong></div><div class="result-line"><span>Điện thoại</span><strong>${escapeHTML(c.phone)}</strong></div><div class="result-line"><span>Email</span><strong>${escapeHTML(c.email||'—')}</strong></div><div class="result-line"><span>Địa chỉ</span><strong>${escapeHTML(c.address||'—')}</strong></div></div>
+    <h3 class="section-label">Lịch sử mua hàng · giao dịch mới nhất trước</h3><div class="table-wrap"><table><thead><tr><th>Mã hóa đơn</th><th>Ngày mua</th><th>Sách · thể loại · số lượng</th><th>Tổng SL</th><th>Tổng tiền</th><th>Đã thanh toán</th><th>Còn nợ</th><th>Chi tiết</th></tr></thead><tbody>${history||'<tr><td colspan="8">Chưa có lịch sử mua hàng.</td></tr>'}</tbody></table></div>`,`${canEditCustomer(c.id)?`<button class="btn btn-secondary" data-action="edit-customer" data-id="${escapeHTML(c.id)}">${state.role==='customer'?'Sửa thông tin cá nhân':'Sửa hồ sơ'}</button>`:''}${canPerform('delete-customer')?`<button class="btn btn-danger" data-action="delete-customer" data-id="${escapeHTML(c.id)}">Xóa khách hàng</button>`:''}<button class="btn btn-secondary" data-action="close-modal">Đóng</button>`);
+}
+function invoiceDetail(id){
+  const invoice=state.invoices.find(item=>item.id===id);if(!invoice)return;
+  if(state.role==='customer' && activeUser()?.customerId!==invoice.customerId){toast('Bạn không có quyền xem hóa đơn của khách hàng khác.','error');return;}
+  const customer=customerById(invoice.customerId);
+  const rows=invoice.items.map(item=>{const book=bookById(item.bookId);return `<tr><td>${escapeHTML(book?.name||item.bookId)}</td><td>${escapeHTML(book?.category||'—')}</td><td>${item.qty}</td><td>${money(item.unitPrice)}</td><td>${money(item.qty*item.unitPrice)}</td></tr>`;}).join('');
+  const canOnlinePay=invoice.debt>0&&(['manager','cashier'].includes(state.role)||(state.role==='customer'&&activeUser()?.customerId===invoice.customerId));
+  const onlinePayButton=canOnlinePay?`<button class="btn btn-primary" data-action="online-pay" data-id="${escapeHTML(invoice.id)}">Thanh toán online (sandbox)</button>`:'';
+  openModal(`Chi tiết hóa đơn · ${escapeHTML(invoice.id)}`,`<div class="result-line"><span>Khách hàng</span><strong>${escapeHTML(customer?.name||'Khách hàng lẻ')}</strong></div><div class="result-line"><span>Ngày mua</span><strong>${dateVN(invoice.date)}</strong></div><div class="table-wrap"><table><thead><tr><th>Tên sách</th><th>Thể loại</th><th>Số lượng</th><th>Đơn giá</th><th>Thành tiền</th></tr></thead><tbody>${rows}</tbody></table></div><div class="result-line"><span>Tạm tính</span><strong>${money(invoice.subtotal)}</strong></div><div class="result-line"><span>Giảm giá</span><strong>${money(invoice.discount)}</strong></div><div class="result-total"><span>Tổng hóa đơn</span><strong>${money(invoice.total)}</strong></div><div class="result-line"><span>Đã thanh toán</span><strong>${money(invoice.paid)}</strong></div><div class="result-line"><span>Còn nợ</span><strong>${money(invoice.debt)}</strong></div>${canOnlinePay?'<div class="notice info">Thanh toán online đang chạy ở chế độ sandbox mô phỏng; không phát sinh giao dịch tiền thật.</div>':''}`,`<button class="btn btn-secondary" data-action="close-modal">Đóng</button><button class="btn btn-secondary" data-action="print">In hóa đơn</button>${onlinePayButton}`);
+}
+
+function getRows(form,kind){
+  return [...form.querySelectorAll(`[data-line-row="${kind}"]`)].map(row=>({
+    bookId:row.querySelector(`[name="${kind}Book"]`)?.value||'',
+    qty:Number(row.querySelector(`[name="${kind}Qty"]`)?.value||0),
+    unitCost:Number(row.querySelector(`[name="${kind}Cost"]`)?.value||0),
+    condition:row.querySelector('[name="returnCondition"]')?.value||'good'
+  }));
+}
+function calcImport(form){
+  const rows=getRows(form,'import');const total=rows.reduce((s,x)=>s+x.qty*x.unitCost,0);const qty=rows.reduce((s,x)=>s+x.qty,0);
+  form.querySelectorAll('[data-line-row="import"]').forEach(row=>{const b=bookById(row.querySelector('[name="importBook"]')?.value);const count=Number(row.querySelector('[name="importQty"]')?.value||0);const cost=Number(row.querySelector('[name="importCost"]')?.value||0);const hint=row.querySelector('[data-entry-line-hint]');if(hint)hint.textContent=b?`Mã ${b.id} · ${b.name} · ${b.category} · ${b.author} · ${b.publisher} · Tồn trước nhập: ${num(b.stock)} quyển · Nhập: ${num(count)} · Đơn giá: ${money(cost)} · Thành tiền dòng: ${money(count*cost)}.`:'Chọn đầu sách để xem mã, tên, thể loại, tác giả, nhà xuất bản và thành tiền của dòng nhập.';});
+  const set=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};
+  set('import-count',`${rows.length} dòng`);set('import-qty',`${num(qty)} quyển`);set('import-total',money(total));return {rows,total,qty};
+}
+function calcSale(form){
+  const customer=customerById(form.elements.customerId?.value);const rows=getRows(form,'sale');let subtotal=0,discount=0,items=[];let hasIssue=false;
+  rows.forEach(r=>{const b=bookById(r.bookId);if(!b||r.qty<=0||!Number.isInteger(r.qty)){if(r.bookId||r.qty)hasIssue=true;return;}const base=sellingPrice(b);const rate=effectiveDiscount(b.id,customer);const lineBase=base*r.qty;const lineDiscount=Math.round(lineBase*rate/100);const finalLine=lineBase-lineDiscount;subtotal+=lineBase;discount+=lineDiscount;items.push({bookId:b.id,qty:r.qty,unitPrice:Math.round(base*(1-rate/100)),discountRate:rate,basePrice:base,total:finalLine});});
+  const total=subtotal-discount;const paid=Number(form.elements.paid?.value||0);const debt=Math.max(0,total-paid);const change=Math.max(0,paid-total);
+  const set=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};set('sale-subtotal',money(subtotal));set('sale-discount',`− ${money(discount)}`);set('sale-total',money(total));set('sale-paid',money(paid));set('sale-balance',debt?money(debt):`Thừa ${money(change)}`);
+  const hint=document.getElementById('sale-benefit');if(hint){const membership=memberDiscount(customer);const promo=rows.map(r=>activePromotionForBook(r.bookId)?.discount||0).filter(x=>x>0);const highest=Math.max(membership,...promo,0);hint.textContent=customer?`Ưu đãi áp dụng cao nhất: ${highest}%${membership?` (thẻ ${membership}%)`:''}${promo.length?` · khuyến mãi tối đa ${Math.max(...promo)}%`:''}.`:'Chọn khách hàng để xem ưu đãi thành viên.';}
+  refreshSaleStockHints(form);refreshSaleCustomerInfo(form);
+  return {customer,rows,items,subtotal,discount,total,paid,debt,change,hasIssue};
+}
+function calcReceipt(form){
+  const input=form.elements.amount;
+  const raw=String(input?.value??'').trim();
+  let amount=Number(raw||0);
+  if(raw!=='' && (!Number.isFinite(amount) || amount<0)){
+    amount=0;
+    if(input)input.value='';
+    toast('Số tiền thu phải lớn hơn 0, không được nhập số âm.','error');
+  }
+  const c=customerById(form.elements.customerId?.value);const before=c?.debt||0;const after=before-amount;
+  const set=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};set('debt-before',money(before));set('debt-amount',money(amount));set('debt-after',money(after));
+  const context=document.getElementById('receipt-customer-context');if(context)context.innerHTML=c?`Khách hàng: <b>${escapeHTML(c.name)}</b> · ${escapeHTML(c.phone||'')}<br>Công nợ hiện tại: <b>${money(before)}</b>`:'Chọn khách hàng để xem số nợ hiện tại trước khi nhập khoản thu.';
+  return {c,before,amount,after};
+}
+function returnCalculation(form){
+  const invoice=state.invoices.find(i=>i.id===form.elements.invoiceId?.value);const rowBook=form.elements.oldBook?.value||'';const original=invoice?.items.find(it=>it.bookId===rowBook);const book=bookById(rowBook);const qty=Number(form.elements.qty?.value||0);const condition=form.elements.condition?.value||'good';const wear=condition==='worn'?state.settings.wearFeeRate:0;const base=(original?.unitPrice||0)*qty;const fee=Math.round(base*wear/100);const accepted=base-fee;const kind=form.elements.kind?.value||'return';const newBook=bookById(form.elements.newBook?.value);const newQty=Number(form.elements.newQty?.value||0);const newValue=kind==='exchange'&&newBook? sellingPrice(newBook)*newQty:0;const balance=newValue-accepted;
+  const set=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};set('return-value',money(base));set('return-fee',money(fee));set('exchange-value',money(newValue));set('return-balance',balance>0?`Trả thêm ${money(balance)}`:`Hoàn ${money(Math.abs(balance))}`);
+  const context=document.getElementById('return-book-context');if(context){const remaining=original?original.qty-(original.returnedQty||0):0;context.innerHTML=book&&original?`Mã sách: <b>${escapeHTML(book.id)}</b> · ${escapeHTML(book.name)} · Thể loại: <b>${escapeHTML(book.category)}</b> · Đã mua: <b>${num(original.qty)}</b> · Còn đủ điều kiện đổi/trả: <b>${num(remaining)}</b> · Đơn giá hóa đơn: <b>${money(original.unitPrice||0)}</b> · Giá trị trả theo số lượng nhập: <b>${money(base)}</b>.`:'Chọn sách trên hóa đơn để xem thể loại, số lượng còn được đổi/trả và giá trị tương ứng.';}
+  return {invoice,book,original,qty,condition,wear,base,fee,accepted,kind,newBook,newQty,newValue,balance};
+}
+function calcMarkdown(form){
+  const b=bookById(form.elements.bookId?.value);const damage=Number(form.elements.damage?.value||0);const qty=Number(form.elements.qty?.value||0);const rate=damage>=50?state.settings.damagedAtLeast50Discount:state.settings.damagedBelow50Discount;const base=b?sellingPrice(b):0;const final=Math.round(base*(1-rate/100));const discountPerBook=base-final;const total=final*qty;const saving=discountPerBook*qty;
+  const set=(id,v)=>{const el=document.getElementById(id);if(el)el.textContent=v;};set('markdown-base',money(base));set('markdown-rate',`${rate}%`);set('markdown-discount',money(discountPerBook));set('markdown-final',money(final));set('markdown-total',money(total));set('markdown-saving',money(saving));return {b,damage,qty,rate,base,final,discountPerBook,total,saving};
+}
+function handleImport(form){
+  if(!can('import'))throw new Error('Vai trò hiện tại không được phép nhập kho.');
+  const d=new FormData(form),date=d.get('date'),supplierId=d.get('supplier'),supplier=state.suppliers.find(item=>item.id===supplierId),{rows,total}=calcImport(form);
+  if(!supplier)throw new Error('Vui lòng chọn nhà cung cấp hợp lệ.');if(!rows.length)throw new Error('Phiếu nhập cần ít nhất một dòng sách.');
+  const grouped={};rows.forEach(row=>grouped[row.bookId]=(grouped[row.bookId]||0)+row.qty);
+  for(const [bookId,qty] of Object.entries(grouped)){const book=bookById(bookId);if(!book)throw new Error('Vui lòng chọn đầu sách hợp lệ.');if(!Number.isInteger(qty)||qty<state.settings.minImportQty)throw new Error(`Sách “${book.name}” phải nhập ít nhất ${state.settings.minImportQty} quyển.`);if(book.stock>=state.settings.maxStockBeforeImport)throw new Error(`Không thể nhập “${book.name}” vì tồn kho hiện tại phải nhỏ hơn ${state.settings.maxStockBeforeImport} quyển.`);}
+  for(const row of rows){if(!Number.isInteger(row.qty)||row.qty<=0)throw new Error('Số lượng nhập phải là số nguyên dương.');if(row.unitCost<=0)throw new Error('Đơn giá nhập phải lớn hơn 0.');}
+  const id=uid('PN');const receipt={id,date,createdBy:activeUser()?.name||'',supplierId,items:rows.map(row=>({bookId:row.bookId,qty:row.qty,unitCost:row.unitCost})),total};
+  rows.forEach(row=>{const book=bookById(row.bookId);book.stock+=row.qty;book.costPrice=row.unitCost;state.inventoryMoves.push({date,bookId:row.bookId,qty:row.qty,type:'import',ref:id});});state.importReceipts.push(receipt);addNotification(`Đã lưu phiếu nhập ${id}; tồn kho đã được cập nhật.`);save();toast(`Lưu phiếu nhập ${id} thành công.`);render();
+}
+
+function handleSale(form){
+  if(!can('sales'))throw new Error('Vai trò hiện tại không được phép bán sách.');
+  const d=new FormData(form),calc=calcSale(form),date=d.get('date');if(!calc.customer)throw new Error('Vui lòng chọn khách hàng.');if(!calc.items.length)throw new Error('Vui lòng chọn ít nhất một sách để bán.');if(calc.hasIssue)throw new Error('Kiểm tra lại sách và số lượng bán.');if(calc.paid<0)throw new Error('Số tiền thanh toán không hợp lệ.');
+  const grouped={};calc.items.forEach(it=>grouped[it.bookId]=(grouped[it.bookId]||0)+it.qty);
+  Object.entries(grouped).forEach(([id,qty])=>{const b=bookById(id);if(b.stock-qty<state.settings.minStockAfterSale)throw new Error(`Sách “${b.name}” sau bán phải còn ít nhất ${state.settings.minStockAfterSale} quyển.`);});
+  if(calc.customer.debt+calc.debt>state.settings.maxDebt)throw new Error(`Công nợ sau bán vượt mức tối đa ${money(state.settings.maxDebt)}.`);
+  const id=uid('HD');const invoice={id,date,customerId:calc.customer.id,items:calc.items.map(({bookId,qty,unitPrice,discountRate,basePrice,total})=>({bookId,qty,unitPrice,discountRate,basePrice,total,returnedQty:0})),subtotal:calc.subtotal,discount:calc.discount,total:calc.total,paid:Math.min(calc.paid,calc.total),change:calc.change,debt:calc.debt};
+  Object.entries(grouped).forEach(([bookId,qty])=>{bookById(bookId).stock-=qty;state.inventoryMoves.push({date,bookId,qty:-qty,type:'sale',ref:id});});calc.customer.debt+=calc.debt;calc.customer.totalSpent+=calc.total;if(calc.debt>0)state.debtMoves.push({date,customerId:calc.customer.id,amount:calc.debt,type:'creditSale',ref:id});state.invoices.push(invoice);addNotification(`Đã lập hóa đơn ${id} cho ${calc.customer.name}.`);save();toast(`Lập hóa đơn ${id} thành công.`);showInvoice(id);render();
+}
+function showInvoice(id){
+  const i=state.invoices.find(x=>x.id===id);if(!i)return;const c=customerById(i.customerId);const rows=i.items.map(it=>`<tr><td>${escapeHTML(bookById(it.bookId)?.name||it.bookId)}</td><td>${it.qty}</td><td>${money(it.unitPrice)}</td><td>${money(it.qty*it.unitPrice)}</td></tr>`).join('');
+  openModal(`Hóa đơn bán sách · ${id}`,`<div style="text-align:center;margin-bottom:16px"><b style="font:800 18px Manrope;color:#1f4d3a">BOOKNEST</b><div style="font-size:11px;color:#89958d">HÓA ĐƠN BÁN SÁCH</div></div><div class="result-line"><span>Khách hàng</span><strong>${escapeHTML(c?.name||'')}</strong></div><div class="result-line"><span>Ngày lập</span><strong>${dateVN(i.date)}</strong></div><div class="table-wrap" style="margin-top:13px"><table><thead><tr><th>Tên sách</th><th>SL</th><th>Đơn giá</th><th>Thành tiền</th></tr></thead><tbody>${rows}</tbody></table></div><div class="result-line"><span>Tạm tính</span><strong>${money(i.subtotal)}</strong></div><div class="result-line"><span>Giảm giá</span><strong>${money(i.discount)}</strong></div><div class="result-total"><span>Tổng thanh toán</span><strong>${money(i.total)}</strong></div><div class="result-line"><span>Khách đã trả</span><strong>${money(i.paid)}</strong></div><div class="result-line"><span>Còn nợ</span><strong>${money(i.debt)}</strong></div>`,`<button class="btn btn-secondary" data-action="close-modal">Đóng</button><button class="btn btn-primary" data-action="print">In hóa đơn</button>`);
+}
+function handleReceipt(form){
+  if(!can('receipt'))throw new Error('Vai trò hiện tại không được phép thu tiền nợ.');
+  const d=new FormData(form),rawAmount=Number(String(d.get('amount')??'').trim());
+  const calc=calcReceipt(form),date=d.get('date');if(!calc.c)throw new Error('Vui lòng chọn khách hàng.');if(!Number.isFinite(rawAmount)||rawAmount<=0||!Number.isFinite(calc.amount)||calc.amount<=0)throw new Error('Số tiền thu phải lớn hơn 0.');if(state.settings.useDebtCollectionRule&&calc.amount>calc.before)throw new Error('Số tiền thu không được vượt quá số nợ hiện tại.');if(calc.amount>calc.before&&!state.settings.useDebtCollectionRule)toast('Quy tắc giới hạn thu nợ đang tắt; khoản thu lớn hơn dư nợ sẽ được ghi nhận theo bản demo.','warning');
+  const id=uid('PT');calc.c.debt=Math.max(0,calc.before-calc.amount);state.receipts.push({id,date,customerId:calc.c.id,amount:calc.amount,debtBefore:calc.before,debtAfter:calc.c.debt});state.debtMoves.push({date,customerId:calc.c.id,amount:-Math.min(calc.before,calc.amount),type:'receipt',ref:id});addNotification(`Đã lưu phiếu thu ${id}.`);save();toast(`Lưu phiếu thu ${id} thành công.`);render();
+}
+function handleReturn(form){
+  if(!can('returns'))throw new Error('Vai trò hiện tại không được phép đổi/trả sách.');
+  const d=new FormData(form),x=returnCalculation(form),date=d.get('date');if(!x.invoice)throw new Error('Vui lòng chọn hóa đơn mua hợp lệ.');if(!x.original||!x.book)throw new Error('Hãy chọn sách khách trả trên hóa đơn.');if(x.qty<=0||!Number.isInteger(x.qty))throw new Error('Số lượng trả phải là số nguyên dương.');
+  const age=Math.floor((new Date(`${date}T00:00:00`)-new Date(`${x.invoice.date}T00:00:00`))/86400000);if(age<0||age>state.settings.returnDays)throw new Error(`Chỉ được đổi/trả trong ${state.settings.returnDays} ngày kể từ ngày mua.`);
+  const remaining=x.original.qty-(x.original.returnedQty||0);if(x.qty>remaining)throw new Error(`Số lượng trả vượt quá số lượng còn được trả (${remaining} quyển).`);
+  if(x.kind==='exchange'){if(!x.newBook)throw new Error('Vui lòng chọn sách mới để đổi.');if(x.newQty<1||!Number.isInteger(x.newQty))throw new Error('Số lượng sách mới không hợp lệ.');if(x.newBook.stock-x.newQty<state.settings.minStockAfterExchange)throw new Error(`Tồn sách mới sau đổi phải còn ít nhất ${state.settings.minStockAfterExchange} quyển.`);}
+  const c=customerById(x.invoice.customerId);const projectedDebt=c.debt+(x.kind==='exchange'?Math.max(0,x.newValue-x.accepted):0);if(projectedDebt>state.settings.maxDebt)throw new Error(`Công nợ sau khi đổi sách vượt mức tối đa ${money(state.settings.maxDebt)}.`);const id=uid('DT');x.original.returnedQty=(x.original.returnedQty||0)+x.qty;x.book.stock+=x.qty;state.inventoryMoves.push({date,bookId:x.book.id,qty:x.qty,type:'return',ref:id});
+  let extra=0,refund=0,offset=0,cashRefund=0;
+  if(x.kind==='exchange'){
+    x.newBook.stock-=x.newQty;state.inventoryMoves.push({date,bookId:x.newBook.id,qty:-x.newQty,type:'exchange',ref:id});
+    const delta=x.newValue-x.accepted;if(delta>0){extra=delta;c.debt+=extra;state.debtMoves.push({date,customerId:c.id,amount:extra,type:'creditSale',ref:id});}else{refund=-delta;offset=Math.min(c.debt,refund);c.debt-=offset;cashRefund=refund-offset;if(offset)state.debtMoves.push({date,customerId:c.id,amount:-offset,type:'receipt',ref:id});}
+  } else {refund=x.accepted;offset=Math.min(c.debt,refund);c.debt-=offset;cashRefund=refund-offset;if(offset)state.debtMoves.push({date,customerId:c.id,amount:-offset,type:'receipt',ref:id});}
+  state.returns.push({id,date,invoiceId:x.invoice.id,customerId:c.id,kind:x.kind,bookId:x.book.id,qty:x.qty,condition:x.condition,accepted:x.accepted,fee:x.fee,newBookId:x.newBook?.id||'',newQty:x.newQty||0,extra,refund,offset,cashRefund});addNotification(`Đã lưu phiếu ${x.kind==='exchange'?'đổi':'trả'} sách ${id}.`);save();toast(`Lưu phiếu ${id} thành công.`);render();
+}
+function handleMember(form){
+  if(!can('members'))throw new Error('Vai trò hiện tại không được phép lập thẻ thành viên.');
+  const d=new FormData(form),c=customerById(d.get('customerId')),tier=Number(d.get('tier')),duration=d.get('duration'),date=d.get('date');if(!c)throw new Error('Vui lòng chọn khách hàng.');const discount=state.settings.memberDiscounts[tier];const monthly=state.settings.memberMonthlyFees[tier];const fee=duration==='year'?Math.round(monthly*12*(1-state.settings.annualFeeDiscount/100)):monthly;const expires=addMonths(date,duration==='year'?12:1);const id=uid('TV');const membership={id,tier,discount,fee,duration,start:date,expires};c.membership=membership;state.memberships.push({id,customerId:c.id,tier,discount,fee,duration,expires});addNotification(`Đã đăng ký thẻ thành viên ${id} cho ${c.name}.`);save();toast('Đăng ký thẻ thành viên thành công.');render();
+}
+function handlePromotion(form){
+  if(!can('promotions'))throw new Error('Vai trò hiện tại không được phép lập chương trình khuyến mãi.');
+  const d=new FormData(form),start=d.get('start'),end=d.get('end'),discount=Number(d.get('discount')),allBooks=d.get('scope')==='all',bookIds=[...form.elements.bookIds.selectedOptions].map(o=>o.value);if(!d.get('name')||!d.get('condition'))throw new Error('Vui lòng nhập tên chương trình và điều kiện áp dụng.');if(end<start)throw new Error('Ngày kết thúc phải lớn hơn hoặc bằng ngày bắt đầu.');if(discount<0||discount>100)throw new Error('Mức giảm giá phải từ 0 đến 100%.');if(!allBooks&&!bookIds.length)throw new Error('Hãy chọn ít nhất một đầu sách áp dụng.');const id=uid('KM');state.promotions.push({id,name:d.get('name'),start,end,condition:d.get('condition'),discount,allBooks,bookIds});addNotification(`Đã lưu chương trình khuyến mãi ${d.get('name')}.`);save();toast('Lưu chương trình khuyến mãi thành công.');render();
+}
+function handleMarkdown(form){
+  if(!can('markdown'))throw new Error('Vai trò hiện tại không được phép lập sách giảm giá.');
+  const d=new FormData(form),x=calcMarkdown(form);if(!x.b)throw new Error('Vui lòng chọn sách.');if(!d.get('reason'))throw new Error('Vui lòng nhập lý do giảm giá / xuất hủy.');if(x.qty<1||!Number.isInteger(x.qty))throw new Error('Số lượng phải là số nguyên dương.');if(x.qty>state.settings.maxMarkdownQty)throw new Error(`Số lượng giảm giá tối đa là ${state.settings.maxMarkdownQty} quyển / đầu sách / lần.`);if(x.qty>x.b.stock)throw new Error('Số lượng giảm giá vượt tồn kho hiện tại.');const id=uid('GG');const total=x.final*x.qty;x.b.stock-=x.qty;state.inventoryMoves.push({date:d.get('date'),bookId:x.b.id,qty:-x.qty,type:'markdown',ref:id});state.markdowns.push({id,date:d.get('date'),bookId:x.b.id,qty:x.qty,damage:x.damage,discountRate:x.rate,finalUnitPrice:x.final,total,reason:d.get('reason')});addNotification(`Đã lưu danh sách sách giảm giá ${id}.`);save();toast('Lưu danh sách sách giảm giá thành công.');render();
+}
+function handleBook(form){
+  const d=new FormData(form),oldId=d.get('oldId'),id=String(d.get('id')||'').trim();
+  if(!(oldId?canPerform('edit-book'):canPerform('add-book')))throw new Error('Tài khoản hiện tại không có quyền thêm hoặc sửa đầu sách.');if(!id)throw new Error('Mã sách không được để trống.');
+  if(state.books.some(book=>book.id.toLowerCase()===id.toLowerCase()&&book.id!==oldId))throw new Error('Mã sách đã tồn tại.');
+  const old=bookById(oldId);const item={id,name:String(d.get('name')||'').trim(),author:String(d.get('author')||'').trim(),category:String(d.get('category')||'').trim(),publisher:String(d.get('publisher')||'').trim(),costPrice:Number(d.get('costPrice')),stock:old?.stock||0,openingStock:old?.openingStock||0,location:String(d.get('location')||'').trim(),cover:String(d.get('cover')||state.books[0]?.cover||'assets/covers/book-001.webp')};
+  if(!item.name||!item.author||!item.category||!item.publisher)throw new Error('Vui lòng nhập đủ tên sách, tác giả, thể loại và nhà xuất bản.');if(!Number.isFinite(item.costPrice)||item.costPrice<=0)throw new Error('Giá nhập phải lớn hơn 0.');
+  if(old){Object.assign(old,item);}else{item.stock=0;item.openingStock=0;state.books.push(item);}
+  const addReference=(type,prefix,value)=>{const list=state.bookReferences[type];if(value&&!list.some(entry=>entry.name.toLocaleLowerCase('vi')===value.toLocaleLowerCase('vi')))list.push({id:uid(prefix),name:value});};
+  addReference('authors','TG',item.author);addReference('categories','TL',item.category);addReference('publishers','NXB',item.publisher);
+  addNotification(`${old?'Đã cập nhật':'Đã thêm'} đầu sách ${item.name}.`);save();closeModal();toast(old?'Cập nhật sách thành công.':'Thêm đầu sách thành công.');render();
+}
+function handleCustomer(form){
+  const d=new FormData(form),oldId=String(d.get('oldId')||''),id=String(d.get('id')||'').trim(),name=String(d.get('name')||'').trim(),phone=String(d.get('phone')||'').trim(),birthDate=String(d.get('birthDate')||''),address=String(d.get('address')||'').trim(),email=String(d.get('email')||'').trim();
+  if(oldId){if(!canEditCustomer(oldId))throw new Error('Tài khoản hiện tại không có quyền sửa hồ sơ khách hàng này.');}
+  else{if(!canPerform('add-customer'))throw new Error('Tài khoản hiện tại không có quyền thêm khách hàng mới.');}
+  const existing=oldId?customerById(oldId):null;
+  if(oldId&&!existing)throw new Error('Không tìm thấy hồ sơ khách hàng cần cập nhật.');
+  if(!id||state.customers.some(customer=>customer.id.toLowerCase()===id.toLowerCase()&&customer.id!==oldId))throw new Error('Mã khách hàng đã tồn tại hoặc không hợp lệ.');
+  if(state.customers.some(customer=>customer.phone===phone&&customer.id!==oldId))throw new Error('Số điện thoại đã được sử dụng.');
+  if(!/^\d{9,11}$/.test(phone))throw new Error('Số điện thoại cần có từ 9 đến 11 chữ số.');
+  if(!name)throw new Error('Vui lòng nhập họ tên.');
+  if(!address)throw new Error('Vui lòng nhập địa chỉ.');
+  if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new Error('Email không đúng định dạng.');
+  if(birthDate&&birthDate>todayISO())throw new Error('Ngày sinh không được lớn hơn ngày hiện tại.');
+  if(existing){
+    customerSearchIndex.delete(existing);
+    Object.assign(existing,{id:existing.id,name,phone,birthDate,address,email});
+    state.users.forEach(u=>{if(u.customerId===existing.id)u.name=name;});
+    addNotification(`${state.role==='customer'?'Khách hàng tự cập nhật':'Đã cập nhật'} hồ sơ khách hàng ${existing.id} (${name}).`,'info');
+  }else{
+    const customer={id,name,phone,birthDate,address,email,debt:0,openingDebt:0,totalSpent:0,membership:null};
+    state.customers.push(customer);
+    addNotification(`Đã thêm khách hàng mới ${id} (${name}).`,'info');
+  }
+  save();closeModal();toast(existing?(state.role==='customer'?'Cập nhật thông tin cá nhân thành công.':'Cập nhật thông tin khách hàng thành công.'):'Thêm khách hàng thành công.');render();
+}
+
+function handleUser(form){
+  if(!isAdmin())throw new Error('Chỉ Quản lý (Admin) được quản lý tài khoản.');
+  const d=new FormData(form),name=String(d.get('name')||'').trim(),username=String(d.get('username')||'').trim().toLowerCase(),password=String(d.get('password')||''),role=String(d.get('role')||''),customerId=String(d.get('customerId')||'');
+  if(!name||!username||!password)throw new Error('Vui lòng nhập họ tên, tên đăng nhập và mật khẩu.');if(!/^[a-z0-9._-]{3,32}$/.test(username))throw new Error('Tên đăng nhập cần từ 3–32 ký tự, chỉ gồm chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang.');if(password.length<6)throw new Error('Mật khẩu phải có ít nhất 6 ký tự.');if(state.users.some(user=>user.username.toLowerCase()===username.toLowerCase()))throw new Error('Tên đăng nhập đã tồn tại.');if(!Object.hasOwn(getAllRoles(),role))throw new Error('Vai trò không hợp lệ.');if(role==='customer'&&!customerById(customerId))throw new Error('Vui lòng chọn hồ sơ khách hàng cần liên kết.');
+  const user={id:uid('U'),name,username,password,role,active:true,...(role==='customer'?{customerId}:{})};state.users.push(user);addNotification(`Admin đã tạo tài khoản ${username} (${getRoleName(role)}).`,'info');save();toast('Tạo tài khoản đăng nhập thành công.');render();
+}
+function handleSupplier(form){
+  const d=new FormData(form),oldId=String(d.get('oldId')||''),id=String(d.get('id')||'').trim(),name=String(d.get('name')||'').trim();
+  if(!(oldId?canPerform('edit-supplier'):canPerform('add-supplier')))throw new Error('Tài khoản hiện tại không có quyền quản lý nhà cung cấp.');if(!id||!name)throw new Error('Vui lòng nhập mã và tên nhà cung cấp.');if(state.suppliers.some(item=>item.id.toLowerCase()===id.toLowerCase()&&item.id!==oldId))throw new Error('Mã nhà cung cấp đã tồn tại.');
+  const old=state.suppliers.find(item=>item.id===oldId);if(old)old.name=name;else state.suppliers.push({id,name});save();closeModal();toast(old?'Cập nhật nhà cung cấp thành công.':'Thêm nhà cung cấp thành công.');render();
+}
+
+function handleSettings(form){
+  if(!can('settings'))throw new Error('Tài khoản hiện tại không có quyền thay đổi quy định hệ thống.');
+  const d=new FormData(form),s=state.settings;const numeric=['minImportQty','maxStockBeforeImport','maxDebt','minStockAfterSale','returnDays','wearFeeRate','minStockAfterExchange','annualFeeDiscount','damagedAtLeast50Discount','damagedBelow50Discount','maxMarkdownQty','memberDiscount0','memberDiscount1','memberDiscount2','memberFee0','memberFee1','memberFee2'];
+  const v={};numeric.forEach(k=>v[k]=Number(d.get(k)));if(numeric.some(k=>!Number.isFinite(v[k])||v[k]<0))throw new Error('Các tham số không được âm.');if(v.minImportQty<1||v.maxMarkdownQty<1)throw new Error('Các giới hạn số lượng / ngày phải lớn hơn 0.');if(v.wearFeeRate>100||v.annualFeeDiscount>100||v.damagedAtLeast50Discount>100||v.damagedBelow50Discount>100||v.memberDiscount0>100||v.memberDiscount1>100||v.memberDiscount2>100)throw new Error('Các tỷ lệ phần trăm không được vượt quá 100%.');Object.assign(s,{minImportQty:v.minImportQty,maxStockBeforeImport:v.maxStockBeforeImport,maxDebt:v.maxDebt,minStockAfterSale:v.minStockAfterSale,salePriceFactor:Number(d.get('salePriceFactor'))/100,useDebtCollectionRule:form.elements.useDebtCollectionRule.checked,returnDays:v.returnDays,wearFeeRate:v.wearFeeRate,minStockAfterExchange:v.minStockAfterExchange,annualFeeDiscount:v.annualFeeDiscount,damagedAtLeast50Discount:v.damagedAtLeast50Discount,damagedBelow50Discount:v.damagedBelow50Discount,maxMarkdownQty:v.maxMarkdownQty,memberDiscounts:[v.memberDiscount0,v.memberDiscount1,v.memberDiscount2],memberMonthlyFees:[v.memberFee0,v.memberFee1,v.memberFee2]});if(s.salePriceFactor<1)throw new Error('Tỷ lệ giá bán phải từ 100% trở lên.');addNotification('Các quy định hệ thống đã được cập nhật.');save();toast('Lưu quy định thành công.');render();
+}
+
+function downloadCSV(tableId='report-table'){
+  const table=document.getElementById(tableId)||document.querySelector('#main-content table');if(!table){toast('Không có bảng dữ liệu để xuất.','warning');return;}const rows=[...table.querySelectorAll('tr')].map(tr=>[...tr.children].map(td=>`"${td.innerText.replace(/"/g,'""').replace(/\n/g,' ')}"`).join(','));const blob=new Blob(['\ufeff'+rows.join('\r\n')],{type:'text/csv;charset=utf-8;'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`booknest-${state.page}-${todayISO()}.csv`;a.click();URL.revokeObjectURL(url);toast('Đã xuất file CSV.');
+}
+function exportDataBackup(){
+  const payload={schemaVersion:2,app:'BookNest',exportedAt:new Date().toISOString(),state};
+  const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json;charset=utf-8'});
+  const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`booknest-backup-${todayISO()}.json`;a.click();URL.revokeObjectURL(url);toast('Đã tạo tệp sao lưu JSON.');
+}
+function validateBackup(payload){
+  const candidate=payload?.state;
+  const arrayKeys=['books','customers','users','suppliers','inventoryMoves','invoices','importReceipts','debtMoves'];
+  if(payload?.schemaVersion!==2||!candidate||arrayKeys.some(key=>!Array.isArray(candidate[key]))||!candidate.settings||typeof candidate.settings!=='object')throw new Error('Tệp không đúng định dạng sao lưu BookNest v2.');
+  const unique=(items,label)=>{const ids=items.map(item=>item.id);if(new Set(ids).size!==ids.length||ids.some(id=>!id))throw new Error(`Mã ${label} bị trùng hoặc bị trống.`);};
+  unique(candidate.books,'sách');unique(candidate.customers,'khách hàng');unique(candidate.users,'tài khoản');unique(candidate.suppliers,'nhà cung cấp');
+  const bookIds=new Set(candidate.books.map(book=>book.id));const customerIds=new Set(candidate.customers.map(customer=>customer.id));
+  for(const invoice of candidate.invoices){if(invoice.customerId&&!customerIds.has(invoice.customerId))throw new Error(`Hóa đơn ${invoice.id} tham chiếu khách hàng không tồn tại.`);for(const item of invoice.items||[])if(!bookIds.has(item.bookId))throw new Error(`Hóa đơn ${invoice.id} tham chiếu sách không tồn tại.`);}
+  for(const move of candidate.inventoryMoves)if(!bookIds.has(move.bookId))throw new Error(`Nhật ký kho ${move.ref} tham chiếu sách không tồn tại.`);
+  return candidate;
+}
+async function restoreDataBackup(file){
+  if(!file)return;
+  try{
+    const payload=JSON.parse(await file.text());const candidate=validateBackup(payload);
+    if(!confirm('Phục hồi sẽ thay thế toàn bộ dữ liệu hiện tại. Bạn đã sao lưu dữ liệu mới nhất và muốn tiếp tục?'))return;
+    state={...candidate,currentUserId:null,role:'manager',page:'dashboard',ui:candidate.ui||{lookupBookPage:1,lookupBookQuery:'',catalogPage:1}};
+    ensurePermissionState();
+    save();showLogin();toast('Phục hồi dữ liệu thành công. Hãy đăng nhập lại.');
+  }catch(error){toast(error.message||'Không thể phục hồi tệp dữ liệu.','error');}
+  finally{const input=document.getElementById('restore-file');if(input)input.value='';}
+}
+function showNotifications(){state.page='notifications';save();render();}
+
+// Điều hướng và các thao tác dùng chung
+
+document.getElementById('login-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  signIn(e.currentTarget);
+});
+document.getElementById('register-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  registerCustomer(e.currentTarget);
+});
+document.getElementById('show-register').addEventListener('click',()=>{
+  document.getElementById('login-form').hidden=true;
+  document.getElementById('register-form').hidden=false;
+  const error=document.getElementById('register-error');if(error){error.hidden=true;error.textContent='';}
+  document.querySelector('#register-form [name="name"]')?.focus();
+});
+document.getElementById('show-login').addEventListener('click',()=>{
+  document.getElementById('register-form').hidden=true;
+  document.getElementById('login-form').hidden=false;
+  const error=document.getElementById('login-error');if(error){error.hidden=true;error.textContent='';}
+  document.querySelector('#login-form [name="username"]')?.focus();
+});
+
+document.addEventListener('click',async e=>{
+  const nav=e.target.closest('[data-nav]');if(nav){const page=nav.dataset.nav;if(can(page)){state.page=page;save();render();document.getElementById('sidebar').classList.remove('open');document.getElementById('main-content').focus();}return;}
+  const act=e.target.closest('[data-action]');if(!act)return;const action=act.dataset.action;
+  const guardedActions=['add-book','edit-book','delete-book','add-customer','delete-customer','add-book-reference','edit-book-reference','delete-book-reference','add-supplier','edit-supplier','delete-supplier','add-import-line','add-sale-line','remove-line','calculate-import','calculate-sale','calculate-return','calculate-markdown','toggle-user','edit-user','delete-user','select-perm-role','reset-permissions','delete-custom-role','reset-demo','backup-data','restore-data'];
+  if(action==='edit-customer'){if(!canEditCustomer(act.dataset.id)){toast('Tài khoản hiện tại không có quyền sửa thông tin khách hàng này.','error');return;}}
+  else if(guardedActions.includes(action) && !canPerform(action)){toast('Tài khoản hiện tại không có quyền thực hiện thao tác này.','error');return;}
+  try{
+    if(action==='logout')signOut();
+    else if(action==='new-record'){
+      const form=act.closest('form[data-form]');
+      if(!form)throw new Error('Không tìm thấy biểu mẫu để ghi mới.');
+      form.reset();
+      if(form.dataset.form==='import')document.getElementById('import-lines').innerHTML=lineRow('import',0);
+      if(form.dataset.form==='sale')document.getElementById('sale-lines').innerHTML=saleLineRow();
+      bindLiveCalculations();
+      toast('Đã làm trống biểu mẫu để ghi mới.');
+    }
+    else if(action==='close-entry'){
+      state.page='dashboard';save();render();toast('Đã đóng màn hình nhập liệu.');
+    }
+    else if(action==='open-chat'){document.getElementById('chatbox').hidden=false;document.getElementById('chat-input').focus();}
+    else if(action==='close-chat')document.getElementById('chatbox').hidden=true;
+    else if(action==='toggle-sidebar')document.getElementById('sidebar').classList.toggle('open');
+    else if(action==='add-book')editBookModal();
+    else if(action==='edit-book')editBookModal(act.dataset.id);
+    else if(action==='delete-book'){const b=bookById(act.dataset.id);if(!b)return;if(b.stock>0||state.invoices.some(i=>i.items.some(it=>it.bookId===b.id))||state.importReceipts.some(i=>i.items.some(it=>it.bookId===b.id))||state.inventoryMoves.some(move=>move.bookId===b.id)){toast('Không thể xóa: sách còn tồn kho hoặc đã có lịch sử giao dịch.','error');return;}if(confirm(`Xóa đầu sách “${b.name}”?`)){state.books=state.books.filter(x=>x.id!==b.id);save();toast('Đã xóa đầu sách.');render();}}
+    else if(action==='add-import-line'){document.getElementById('import-lines').insertAdjacentHTML('beforeend',lineRow('import',Date.now()));}
+    else if(action==='add-sale-line'){document.getElementById('sale-lines').insertAdjacentHTML('beforeend',saleLineRow());bindLiveCalculations();}
+    else if(action==='remove-line'){const row=act.closest('[data-line-row]');const rows=row?.parentElement;if(rows?.querySelectorAll('[data-line-row]').length>1)row.remove();bindLiveCalculations();}
+    else if(action==='calculate-import'){const f=document.querySelector('[data-form="import"]');if(f)calcImport(f);toast('Đã cập nhật tổng tiền phiếu nhập.','success');}
+    else if(action==='calculate-sale'){const f=document.querySelector('[data-form="sale"]');if(f)calcSale(f);toast('Đã cập nhật tổng tiền hóa đơn.','success');}
+    else if(action==='calculate-return'){const f=document.querySelector('[data-form="return"]');if(f)returnCalculation(f);toast('Đã cập nhật số tiền đổi / trả.','success');}
+    else if(action==='calculate-markdown'){const f=document.querySelector('[data-form="markdown"]');if(f)calcMarkdown(f);toast('Đã cập nhật giá bán sau giảm.','success');}
+    else if(action==='view-customer')customerDetail(act.dataset.id);
+    else if(action==='view-book')bookDetail(act.dataset.id);
+    else if(action==='view-invoice')invoiceDetail(act.dataset.id);
+    else if(action==='online-pay'){
+      const response=await fetch('/api/payments/demo',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({invoiceId:act.dataset.id})});
+      const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.message||'Không thể tạo thanh toán sandbox.');
+      state=data.state;ensurePermissionState();closeModal();toast(`Thanh toán sandbox cho hóa đơn ${act.dataset.id} thành công.`);render();
+    }
+    else if(action==='catalog-page'){catalogPage=Number(act.dataset.page||1);state.ui.catalogPage=catalogPage;save();const target=document.getElementById('catalog-results');if(target)target.innerHTML=renderCatalogResults();}
+    else if(action==='book-page'){lookupBookPage=Number(act.dataset.page||1);state.ui.lookupBookPage=lookupBookPage;save();const target=document.getElementById('lookup-book-results');if(target)target.innerHTML=renderLookupBookResults();}
+    else if(action==='customer-page'){customerLookupPage=Number(act.dataset.page||1);const target=document.getElementById('customer-lookup-results');if(target)target.innerHTML=renderCustomerLookupResults();}
+    else if(action==='invoice-page'){invoiceLookupPage=Number(act.dataset.page||1);const target=document.getElementById('invoice-lookup-results');if(target)target.innerHTML=renderInvoiceLookupResults();}
+    else if(action==='add-customer')addCustomerModal();
+    else if(action==='edit-customer')addCustomerModal(act.dataset.id);
+    else if(action==='delete-customer'){const c=customerById(act.dataset.id);if(!c)return;if(c.debt>0){toast('Không thể xóa khách hàng còn công nợ.','error');return;}if(activeMembership(c)){toast('Không thể xóa khách hàng còn thẻ thành viên trong thời hạn hiệu lực.','error');return;}if(state.invoices.some(i=>i.customerId===c.id)||state.memberships.some(m=>m.customerId===c.id)||state.receipts.some(r=>r.customerId===c.id)){toast('Không thể xóa khách hàng đã có lịch sử giao dịch hoặc hồ sơ liên quan.','error');return;}if(confirm(`Xóa khách hàng “${c.name}”?`)){state.customers=state.customers.filter(x=>x.id!==c.id);state.users=state.users.filter(u=>u.customerId!==c.id);addNotification(`Đã xóa khách hàng ${c.id} (${c.name}).`,'warning');save();closeModal();render();toast('Đã xóa khách hàng.');}}
+    else if(action==='add-book-reference')bookReferenceModal(act.dataset.type);
+    else if(action==='edit-book-reference')bookReferenceModal(act.dataset.type,act.dataset.id);
+    else if(action==='delete-book-reference'){const info=bookReferenceInfo[act.dataset.type];const item=state.bookReferences[act.dataset.type]?.find(x=>x.id===act.dataset.id);if(!item||!info)return;if(state.books.some(book=>book[info.field]===item.name)){toast(`Không thể xóa ${info.label.toLowerCase('vi')} đang được sử dụng bởi đầu sách.`,'error');return;}if(confirm(`Xóa ${info.label.toLowerCase('vi')} “${item.name}”?`)){state.bookReferences[act.dataset.type]=state.bookReferences[act.dataset.type].filter(x=>x.id!==item.id);save();render();toast('Đã xóa danh mục.');}}
+    else if(action==='add-supplier')supplierModal();
+    else if(action==='edit-supplier')supplierModal(act.dataset.id);
+    else if(action==='delete-supplier'){const supplier=state.suppliers.find(item=>item.id===act.dataset.id);if(!supplier)return;if(state.importReceipts.some(receipt=>receipt.supplierId===supplier.id)){toast('Không thể xóa nhà cung cấp đã có phiếu nhập.','error');return;}if(confirm(`Xóa nhà cung cấp “${supplier.name}”?`)){state.suppliers=state.suppliers.filter(item=>item.id!==supplier.id);save();render();toast('Đã xóa nhà cung cấp.');}}
+    else if(action==='edit-user'){editUserModal(act.dataset.id);}
+    else if(action==='toggle-user'){const u=state.users.find(x=>x.id===act.dataset.id);if(!u)return;if(u.id===state.currentUserId){toast('Không thể tự khóa tài khoản đang đăng nhập.','error');return;}const activeManagers=state.users.filter(x=>x.role==='manager'&&x.active).length;if(u.role==='manager'&&u.active&&activeManagers<=1){toast('Không thể khóa tài khoản Admin hoạt động duy nhất.','error');return;}u.active=!u.active;addNotification(`Admin đã ${u.active?'mở khóa':'khóa'} tài khoản ${u.username} (${u.name}).`,'warning');save();toast(u.active?'Đã mở khóa tài khoản.':'Đã khóa tài khoản.');render();}
+    else if(action==='delete-user'){const u=state.users.find(x=>x.id===act.dataset.id);if(!u)return;if(u.id===state.currentUserId){toast('Không thể tự xóa tài khoản đang đăng nhập.','error');return;}const activeManagers=state.users.filter(x=>x.role==='manager'&&x.active).length;if(u.role==='manager'&&u.active&&activeManagers<=1){toast('Không thể xóa tài khoản Admin hoạt động duy nhất.','error');return;}if(confirm(`Xóa tài khoản “${u.username}” (${u.name})?`)){state.users=state.users.filter(x=>x.id!==u.id);addNotification(`Admin đã xóa tài khoản ${u.username} (${u.name}).`,'warning');save();toast('Đã xóa tài khoản.');render();}}
+    else if(action==='select-perm-role'){selectedPermissionRole=act.dataset.role||'cashier';render();}
+    else if(action==='reset-permissions'){if(confirm('Khôi phục phân quyền tất cả các bộ phận về mặc định ban đầu?')){state.rolePermissions=structuredClone(defaultPagePermissions);state.actionPermissions=structuredClone(defaultActionPermissions);Object.keys(state.customRoles||{}).forEach(r=>{state.rolePermissions[r]=['dashboard','notifications'];});ensurePermissionState();addNotification('Admin đã khôi phục phân quyền các bộ phận về mặc định.','warning');save();toast('Đã khôi phục phân quyền mặc định.');render();}}
+    else if(action==='delete-custom-role'){const role=act.dataset.role||'';if(!Object.hasOwn(state.customRoles||{},role))return;if(state.users.some(u=>u.role===role)){toast('Không thể xóa bộ phận đang có tài khoản sử dụng. Hãy đổi vai trò các tài khoản đó trước.','error');return;}if(confirm(`Xóa bộ phận “${state.customRoles[role]}”?`)){const label=state.customRoles[role];delete state.customRoles[role];delete state.rolePermissions[role];Object.keys(state.actionPermissions||{}).forEach(k=>{state.actionPermissions[k]=(state.actionPermissions[k]||[]).filter(r=>r!==role);});selectedPermissionRole='cashier';addNotification(`Admin đã xóa bộ phận ${label}.`,'warning');save();toast(`Đã xóa bộ phận “${label}”.`);render();}}
+    else if(action==='refresh-report'){const input=document.getElementById('report-month');if(input)state.baseMonth=input.value||state.baseMonth;save();render();}
+    else if(action==='print')window.print();
+    else if(action==='export-current')downloadCSV();
+    else if(action==='show-notifications'){state.page='notifications';save();render();}
+    else if(action==='backup-data')exportDataBackup();
+    else if(action==='restore-data')document.getElementById('restore-file')?.click();
+    else if(action==='close-modal')closeModal();
+    else if(action==='modal-backdrop'&&e.target===act)closeModal();
+    else if(action==='reset-demo'){if(confirm('Khôi phục toàn bộ dữ liệu mẫu? Dữ liệu hiện có trong cơ sở dữ liệu sẽ được thay thế.')){state=seedState();ensurePermissionState();save();closeModal();toast('Đã khôi phục dữ liệu mẫu.');render();}}
+  }catch(err){toast(err.message||'Có lỗi xảy ra.','error');}
+});
+
+document.addEventListener('submit',e=>{
+  const form=e.target.closest('[data-form]');if(!form)return;e.preventDefault();
+  try{
+    switch(form.dataset.form){case'import':handleImport(form);break;case'sale':handleSale(form);break;case'receipt':handleReceipt(form);break;case'return':handleReturn(form);break;case'member':handleMember(form);break;case'promotion':handlePromotion(form);break;case'markdown':handleMarkdown(form);break;case'book':handleBook(form);break;case'customer':handleCustomer(form);break;case'user':handleUser(form);break;case'edit-user':handleEditUser(form);break;case'custom-role':handleCustomRole(form);break;case'role-permissions':handleRolePermissions(form);break;case'supplier':handleSupplier(form);break;case'book-reference':handleBookReference(form);break;case'settings':handleSettings(form);break;}
+  }catch(err){toast(err.message||'Vui lòng kiểm tra thông tin nhập.','error');}
+});
+
+document.addEventListener('keydown',e=>{
+  if(e.target?.matches('input[type="number"]')){
+    const minAttr=e.target.getAttribute('min');
+    if(minAttr!==null && Number(minAttr)>=0 && ['-','+','e','E'].includes(e.key)) e.preventDefault();
+  }
+});
+
+document.addEventListener('input',e=>{
+  const f=e.target.closest('form[data-form]');if(f){if(['import','sale','receipt','markdown'].includes(f.dataset.form)){try{if(f.dataset.form==='import')calcImport(f);if(f.dataset.form==='sale')calcSale(f);if(f.dataset.form==='receipt')calcReceipt(f);if(f.dataset.form==='markdown')calcMarkdown(f);}catch{}}}
+  const filter=e.target.dataset.filter;if(filter==='catalog'){catalogQuery=e.target.value;catalogPage=1;state.ui.catalogPage=1;const target=document.getElementById('catalog-results');if(target)target.innerHTML=renderCatalogResults();}
+  if(filter==='lookup-book-search'){lookupBookQuery=e.target.value;lookupBookPage=1;state.ui.lookupBookQuery=lookupBookQuery;state.ui.lookupBookPage=1;const target=document.getElementById('lookup-book-results');if(target)target.innerHTML=renderLookupBookResults();}
+  if(filter==='lookup-book-author'||filter==='lookup-book-publisher'){lookupBookPage=1;const target=document.getElementById('lookup-book-results');if(target)target.innerHTML=renderLookupBookResults();}
+  if(['customer-id','customer-name','customer-phone'].includes(filter)){if(filter==='customer-id')customerLookupId=e.target.value;if(filter==='customer-name')customerLookupName=e.target.value;if(filter==='customer-phone')customerLookupPhone=e.target.value;customerLookupPage=1;const target=document.getElementById('customer-lookup-results');if(target)target.innerHTML=renderCustomerLookupResults();}
+  if(['invoice-id','invoice-name','invoice-phone'].includes(filter)){if(filter==='invoice-id')invoiceLookupId=e.target.value;if(filter==='invoice-name')invoiceLookupName=e.target.value;if(filter==='invoice-phone')invoiceLookupPhone=e.target.value;invoiceLookupPage=1;const target=document.getElementById('invoice-lookup-results');if(target)target.innerHTML=renderInvoiceLookupResults();}
+});
+
+document.addEventListener('change',e=>{
+  if(e.target.id==='restore-file' && e.target.files?.[0]) restoreDataBackup(e.target.files[0]);
+  if(e.target.id==='lookup-book-category'){lookupBookPage=1;const target=document.getElementById('lookup-book-results');if(target)target.innerHTML=renderLookupBookResults();}
+  if(['saleBook','customerId'].includes(e.target.name)){const sale=e.target.closest('[data-form="sale"]');if(sale)calcSale(sale);} 
+  if(['importBook','importQty','importCost'].includes(e.target.name)){const importForm=e.target.closest('[data-form="import"]');if(importForm)calcImport(importForm);}
+  if(e.target.name==='customerId'&&e.target.closest('[data-form="receipt"]')){const receipt=e.target.closest('[data-form="receipt"]');if(receipt)calcReceipt(receipt);}
+  if(e.target.name==='invoiceId'){const form=e.target.closest('[data-form="return"]');const invoice=state.invoices.find(i=>i.id===e.target.value);const customer=invoice?customerById(invoice.customerId):null;const info=document.getElementById('return-invoice-context');if(info)info.innerHTML=invoice?`Hóa đơn <b>${escapeHTML(invoice.id)}</b> · Ngày mua: <b>${dateVN(invoice.date)}</b> · Khách hàng: <b>${escapeHTML(customer?.name||'')}</b> · Điện thoại: <b>${escapeHTML(customer?.phone||'')}</b> · Tổng hóa đơn: <b>${money(invoice.total)}</b>`:'Chọn hóa đơn để xác định khách hàng, ngày mua và các sách còn đủ điều kiện đổi/trả.';}
+  if(e.target.id==='new-user-role'){const box=document.getElementById('user-customer-field');const select=document.getElementById('user-customer-id');if(box){box.hidden=e.target.value!=='customer';if(select)select.required=e.target.value==='customer';}}
+  if(e.target.id==='edit-user-role'){const box=document.getElementById('edit-user-customer-field');const select=document.getElementById('edit-user-customer-id');if(box){box.hidden=e.target.value!=='customer';if(select)select.required=e.target.value==='customer';}}
+  if(e.target.name==='invoiceId'){
+    const form=e.target.closest('form');const invoice=state.invoices.find(i=>i.id===e.target.value);const select=form?.elements.oldBook;if(select){select.innerHTML='<option value="">Chọn sách trên hóa đơn...</option>'+(invoice?.items||[]).map(it=>{const b=bookById(it.bookId);const remaining=it.qty-(it.returnedQty||0);return `<option value="${it.bookId}" ${remaining<=0?'disabled':''}>${escapeHTML(b?.name||it.bookId)} · còn trả ${remaining}</option>`;}).join('');} }
+  if(e.target.name==='scope'){const f=document.querySelector('[data-form="promotion"]');const box=f?.querySelector('[name="bookIds"]');if(box){box.disabled=e.target.value==='all';box.required=e.target.value==='selected';if(box.disabled)box.style.opacity='.5';else box.style.opacity='1';}}
+  if(e.target.name==='kind'){const f=e.target.closest('form');const newBook=f?.elements.newBook;const newQty=f?.elements.newQty;if(newBook){const exchanging=e.target.value==='exchange';newBook.disabled=!exchanging;newBook.required=exchanging;newQty.disabled=!exchanging;newQty.required=exchanging;}}
+  const f=e.target.closest('form[data-form]');if(f){if(f.dataset.form==='sale')calcSale(f);if(f.dataset.form==='return')returnCalculation(f);if(f.dataset.form==='markdown')calcMarkdown(f);}
+  if(e.target.id==='report-month'||e.target.id==='revenue-mode'){
+    const month=document.getElementById('report-month');if(month)state.baseMonth=month.value||state.baseMonth;save();
+  }
+});
+
+// Chatbot gửi câu hỏi đến API nội bộ; nội dung được xử lý từ quy tắc và dữ liệu hệ thống.
+function addChatMessage(text,who){const el=document.createElement('div');el.className=`chat-bubble ${who}`;el.textContent=text;document.getElementById('chat-messages').appendChild(el);document.getElementById('chat-messages').scrollTop=99999;}
+async function answerChat(question){
+  const response = await fetch('/api/chatbot', {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body:JSON.stringify({question})});
+  const data = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(data.message || 'Không thể kết nối trợ lý.');
+  return data.answer || 'Mình chưa tìm thấy câu trả lời phù hợp.';
+}
+async function sendChatQuestion(question){
+  const q=String(question||'').trim();if(!q)return;addChatMessage(q,'user');
+  try{addChatMessage(await answerChat(q),'bot');}catch(error){addChatMessage(error.message||'Hiện chưa thể trả lời.','bot');}
+}
+document.getElementById('chat-form').addEventListener('submit',e=>{e.preventDefault();const input=document.getElementById('chat-input');const q=input.value.trim();if(!q)return;input.value='';sendChatQuestion(q);});
+document.addEventListener('click',e=>{const b=e.target.closest('[data-chat-question]');if(b)sendChatQuestion(b.dataset.chatQuestion);});
+
+showLogin();
+restoreSession();
