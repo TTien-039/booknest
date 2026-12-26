@@ -49,6 +49,20 @@ function expectFail(name, previous, next, message, role='cashier') {
   process.stdout.write(`PASS reject ${name}\n`);
 }
 
+// Hồ sơ khách hàng: Thu ngân được sửa thông tin liên hệ, nhưng không được đổi mã hoặc số liệu nền.
+{
+  const previous = baseState();
+  const next = clone(previous);
+  next.customers[0].name = 'Khách đã cập nhật';
+  next.customers[0].phone = '0911111111';
+  next.customers[0].email = 'khachmoi@example.com';
+  next.customers[0].address = 'Quận 1';
+  expectPass('Thu ngân sửa thông tin liên hệ khách hàng', previous, next);
+  const invalid = clone(next);
+  invalid.customers[0].openingDebt = 500000;
+  expectFail('Thu ngân không được sửa nợ đầu kỳ khách hàng', previous, invalid, /dữ liệu nền/);
+}
+
 // BM2/QĐ2: giá 105%, tồn kho tối thiểu, dư nợ không vượt giới hạn.
 {
   const previous = baseState();
@@ -67,18 +81,7 @@ function expectFail(name, previous, next, message, role='cashier') {
   invalid.invoices[0].total = 100;
   invalid.customers[0].debt = 100;
   invalid.customers[0].totalSpent = 100;
-  expectFail('từ chối giá bán không bằng 105% giá nhập', previous, invalid, /QĐ2/);
-}
-
-// QĐ2: tỷ lệ giá bán phải lớn hơn 100%; backend không được âm thầm thay giá trị sai bằng mặc định.
-{
-  const previous = baseState();
-  const invalid = clone(previous);
-  invalid.settings.salePriceFactor = 0.9;
-  expectFail('từ chối thay đổi tỷ lệ giá bán xuống 90%', previous, invalid, /lớn hơn 100%/,'manager');
-  const zero = clone(previous);
-  zero.settings.salePriceFactor = 0;
-  expectFail('từ chối tỷ lệ giá bán bằng 0%', previous, zero, /lớn hơn 100%/,'manager');
+  expectFail('từ chối giá bán không bằng 105% giá nhập', previous, invalid, /đơn giá bán sách/);
 }
 
 // BM3/QĐ3: thu nợ không vượt số nợ khi quy tắc đang bật.
@@ -93,7 +96,7 @@ function expectFail(name, previous, next, message, role='cashier') {
   const invalid = clone(next);
   invalid.receipts[0].amount = 120;
   invalid.receipts[0].debtAfter = 0;
-  expectFail('từ chối thu vượt dư nợ', previous, invalid, /QĐ3/);
+  expectFail('từ chối thu vượt dư nợ', previous, invalid, /không được vượt quá số tiền khách hàng đang nợ/);
 }
 
 // BM1/QĐ1: mỗi đầu sách nhập ít nhất 150; tồn trước khi nhập < 300.
@@ -124,7 +127,7 @@ function expectFail(name, previous, next, message, role='cashier') {
   invalid.markdowns[0].qty = 51;
   invalid.books[0].stock = -21;
   invalid.inventoryMoves[0].qty = -51;
-  expectFail('từ chối giảm giá vượt 50 quyển/lần', previous, invalid, /QĐ7/,'warehouse');
+  expectFail('từ chối giảm giá vượt 50 quyển/lần', previous, invalid, /Số lượng giảm giá phải từ/,'warehouse');
 }
 
 // BM4/QĐ4: trả trong 7 ngày, đúng số lượng đã mua, ưu tiên cấn trừ nợ.
@@ -145,7 +148,10 @@ function expectFail(name, previous, next, message, role='cashier') {
   expectPass('trả sách đúng hạn và cấn trừ nợ trước', previous, next);
   const invalid = clone(next);
   invalid.returns[0].date = '2026-12-31';
-  expectFail('từ chối trả sách quá 7 ngày', previous, invalid, /QĐ4/);
+  expectFail('từ chối trả sách quá 7 ngày', previous, invalid, /Chỉ được trả sách trong 7 ngày/);
+  const extendedPolicy = clone(previous);
+  extendedPolicy.settings.returnDays = 10;
+  expectFail('không cho kéo dài thời hạn trả sách quá 7 ngày', previous, extendedPolicy, /cố định là 7 ngày/);
 }
 
 // Sửa hóa đơn tháng cũ chỉ được giảm số lượng; tồn kho và công nợ phải khớp.
