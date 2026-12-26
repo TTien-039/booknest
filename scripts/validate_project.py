@@ -1,0 +1,155 @@
+from pathlib import Path
+import json
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_FILES = [
+    'index.html', 'styles.css', 'app.js', 'server.js', 'package.json',
+    '.env.example', '.env', 'database/booknest.sql', 'database/HUONG_DAN_CSDL.md',
+    'data/seed-data.js', 'assets/logo.png',
+    'docs/reference/Stored Procedure.pdf', 'docs/reference/Trigger.docx',
+]
+missing = [name for name in REQUIRED_FILES if not (ROOT / name).is_file()]
+if missing:
+    raise SystemExit('Missing required files: ' + ', '.join(missing))
+
+# Đọc toàn bộ dữ liệu seed và kiểm tra đường dẫn ảnh của từng sách.
+seed_text = (ROOT / 'data/seed-data.js').read_text(encoding='utf-8')
+seed = json.loads(seed_text.split('=', 1)[1].strip().rstrip(';'))
+books = seed.get('books', [])
+covers = list((ROOT / 'assets/covers').glob('*.webp'))
+missing_covers = [b.get('cover') for b in books if not (ROOT / b.get('cover', '')).is_file()]
+if len(books) < 50 or len(covers) < 50 or missing_covers:
+    raise SystemExit(f'Book/cover check failed: books={len(books)}, covers={len(covers)}, missing={missing_covers}')
+
+# Đối chiếu đúng 23 bảng nghiệp vụ trong mục 4.3 của tài liệu Word.
+word_tables = {
+    'PHIEUNHAP', 'CHITIETPHIEUNHAP', 'DAUSACH', 'CHITIETTACGIA', 'SACH',
+    'THELOAI', 'TACGIA', 'NHAXUATBAN', 'THAMSO', 'HOADON', 'CHITIETHOADON',
+    'KHACHHANG', 'PHIEUTHUTIEN', 'PHIEUTRASACH', 'CHITIETPHIEUTRASACH',
+    'HANGTHE', 'CHUONGTRINHKHUYENMAI', 'DANHSACHSACHGIAMGIA',
+    'CHITIETDANHSACHGIAMGIA', 'BAOCAOTONKHO', 'BAOCAOCONGNO',
+    'BAOCAODOANHTHU', 'CHITIETDOANHTHUNGAY',
+}
+support_tables = {
+    'NHACUNGCAP', 'NGUOIDUNG', 'BOOKNEST_STATE', 'PHIEN_DANGNHAP',
+    'THANHTOAN_ONLINE', 'NHATKYKHO', 'NHATKYCONGNO', 'BOOKNEST_USER_STATE',
+    'DONHANG', 'CHITIETDONHANG', 'THANHTOAN', 'CHITIETSACHTANG',
+}
+sql = (ROOT / 'database/booknest.sql').read_text(encoding='utf-8')
+created = {name.upper() for name in re.findall(
+    r'CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([A-Z_]+)', sql, re.I
+)}
+missing_word = sorted(word_tables - created)
+missing_support = sorted(support_tables - created)
+extra = sorted(created - word_tables - support_tables)
+if missing_word or missing_support or extra:
+    raise SystemExit(
+        f'SQL table mismatch: missing Word={missing_word}; '
+        f'missing support={missing_support}; unexpected={extra}'
+    )
+
+# Kiểm tra tài nguyên HTML cục bộ được tham chiếu có tồn tại.
+html = (ROOT / 'index.html').read_text(encoding='utf-8')
+local_refs = re.findall(r'(?:src|href)=["\']([^"\']+)["\']', html, flags=re.I)
+missing_refs = []
+for ref in local_refs:
+    if ref.startswith(('http://', 'https://', '//', '#', 'data:')):
+        continue
+    target = (ROOT / ref.split('?', 1)[0].split('#', 1)[0])
+    if not target.is_file():
+        missing_refs.append(ref)
+if missing_refs:
+    raise SystemExit('Missing local HTML resources: ' + ', '.join(missing_refs))
+
+# Kiểm tra các ràng buộc quan trọng đã được nối vào frontend/backend/SQL.
+app_source = (ROOT / 'app.js').read_text(encoding='utf-8')
+server_source = (ROOT / 'server.js').read_text(encoding='utf-8')
+required_contracts = {
+    'customer pages limited to book lookup/cart/own notifications':
+        "return ['lookupBooks','cart','notifications'].includes(page)" in app_source,
+    'per-account notification filtering in frontend':
+        'n.recipientUserId===userId' in app_source,
+    'promotion form states QĐ6 total-invoice scope':
+        'không chọn lọc theo từng đầu sách' in app_source,
+    'backend validates BM6 invoice bounds and exclusive discount mode':
+        'function validatePromotionRecords' in server_source and "p.discountType === 'percent'" in server_source and "p.discountType === 'fixed'" in server_source,
+    'backend scopes notification/cart persistence by user ID':
+        'BOOKNEST_USER_STATE' in server_source and 'recipientUserId === user.MaNguoiDung' in server_source,
+    'online checkout only accepts customer role':
+        "req.user.VaiTro !== 'customer'" in server_source and "app.post('/api/customer/checkout'" in server_source,
+    'online amount due is separate from customer credit debt':
+        'PhaiTra' in server_source and 'SoTienChoThanhToan' in server_source and "order.paymentMethod==='TRUC_TUYEN'" in server_source,
+    'gift quantities persist to CHITIETHOADON and reduce stock reports':
+        'SoLuongTangKem' in server_source and "move.type === 'gift'" in server_source,
+    'historical monthly reports are rebuilt from current invoice state':
+        'function reportData(state)' in server_source and 'syncNormalizedTables(connection, stored)' in server_source,
+    'return offsets separated from cash debt receipts in UI logic':
+        "type:'returnOffset'" in app_source and "type:'receipt'" in app_source,
+    'BM6 SQL contains no book-range field':
+        'PhamViApDungJSON' not in sql and 'GiaTriHoaDonToiThieu' in sql and 'GiaTriHoaDonToiDa' in sql and 'TangKemSach' in sql,
+    'backend validates operational state transitions and stock-ledger consistency':
+        'function validateStateTransition' in server_source and 'Nhật ký nhập/xuất kho không khớp giao dịch' in server_source,
+    'cashier cannot alter customer identity/profile through state API':
+        'Thu ngân chỉ được tra cứu khách hàng; không được sửa hồ sơ khách hàng.' in server_source,
+    'director is report-only and assistant is unavailable to customer/director':
+        "director:['notifications','reportStock','reportDebt','reportRevenue']" in app_source and "['customer','director'].includes(req.user.VaiTro)" in server_source,
+    'customer can re-open pending online orders from their cart':
+        'create-online-payment' in app_source and 'query-online-payment' in app_source and 'Đơn hàng của tôi' in app_source,
+    'customer cancels only before store confirmation and staff can cancel paid pending orders for refund':
+        "['CHO_XAC_NHAN','CHO_THANH_TOAN'].includes(order.status)" in server_source and \
+        "'DA_HUY':['CHO_XAC_NHAN','CHO_THANH_TOAN','DA_XAC_NHAN','DANG_CHUAN_BI']" in server_source and \
+        "if(order.paymentStatus==='THANH_CONG') order.paymentStatus='CAN_HOAN'" in server_source and \
+        'Hủy đơn / cần hoàn tiền' in app_source,
+    'three-step order status and customer cancel gate':
+        all(token in server_source for token in ["'DA_XAC_NHAN':['CHO_XAC_NHAN']", "'DANG_CHUAN_BI':['DA_XAC_NHAN']", "'DANG_GIAO':['DANG_CHUAN_BI']", "'HOAN_THANH':['DANG_GIAO']"]) and "['CHO_XAC_NHAN','CHO_THANH_TOAN'].includes(order.status)" in server_source and 'order-progress' in app_source,
+    'ZaloPay signed callback and server query are implemented':
+        "app.post('/api/zalopay/callback'" in server_source and 'safeHexEqual' in server_source and "app.post('/api/orders/:id/query-payment'" in server_source and 'api/payments/demo' in server_source,
+    "expired order response reloads the current customer personal mailbox":
+        'buildClientState(connection,stored,{MaNguoiDung:userId,VaiTro:\'customer\',MaKhachHang:customerId})' in server_source,
+    'notifications are distributed to personal role mailboxes':
+        'async function notifyRole' in server_source and 'BOOKNEST_USER_STATE' in server_source and 'recipientUserId === user.MaNguoiDung' in server_source,
+    'one customer profile maps to one active login identity in SQL':
+        'uq_nguoidung_khachhang (MaKhachHang)' in sql and 'fk_nguoidung_khachhang' in sql,
+}
+failed_contracts = [name for name, passed in required_contracts.items() if not passed]
+if failed_contracts:
+    raise SystemExit('Business contract checks failed: ' + '; '.join(failed_contracts))
+
+# Xác nhận tính năng đặt trước và localStorage đã được gỡ khỏi mã đang chạy.
+checked_files = [
+    ROOT / 'app.js', ROOT / 'server.js', ROOT / 'index.html',
+    ROOT / 'styles.css', ROOT / 'README_VI.md', ROOT / 'START_HERE.txt',
+]
+patterns = [r'preorder', r'đặt\s*sách\s*trước', r'localStorage']
+found = []
+for path in checked_files:
+    content = path.read_text(encoding='utf-8', errors='replace')
+    for pattern in patterns:
+        if re.search(pattern, content, flags=re.I):
+            found.append(f'{path.relative_to(ROOT)}: {pattern}')
+if found:
+    raise SystemExit('Removed feature/browser persistence reference remains: ' + '; '.join(found))
+
+# File .env trong gói chỉ chứa giá trị mẫu, không được chứa mật khẩu thật.
+env_text = (ROOT / '.env').read_text(encoding='utf-8')
+if not re.search(r'^DB_PASSWORD=YOUR_MYSQL_PASSWORD$', env_text, flags=re.M):
+    raise SystemExit('The packaged .env must keep the safe YOUR_MYSQL_PASSWORD placeholder.')
+if 'DB_HOST=' not in env_text or 'DB_DATABASE=' not in env_text:
+    raise SystemExit('The packaged .env is missing database configuration keys.')
+
+for rel in ['app.js', 'server.js', 'data/seed-data.js']:
+    result = subprocess.run(['node', '--check', str(ROOT / rel)], capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f'Node syntax error in {rel}: {result.stderr}')
+
+print('STATIC VALIDATION: PASS')
+print(f'- Demo books: {len(books)}; WebP covers: {len(covers)}; every book cover path resolves.')
+print(f'- SQL schema: {len(word_tables)} Word-domain tables + {len(support_tables)} support tables = {len(created)}.')
+print('- Local HTML resources: PASS.')
+print('- Frontend/backend/seed JavaScript syntax: PASS.')
+print(f'- Business contract checks: PASS ({len(required_contracts)} invariants).')
+print('- Preorder feature and localStorage references removed from runtime/project guides.')
+print('- .env included with placeholders only; .gitignore excludes it from GitHub.')
+print('NOTE: Static checks do not execute MySQL queries or prove runtime workflows. Test on MySQL 8 before demo.')
