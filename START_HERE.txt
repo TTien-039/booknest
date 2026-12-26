@@ -1,0 +1,37 @@
+BOOKNEST – QUẢN LÝ NHÀ SÁCH FULL-STACK
+
+CÁCH CHẠY
+1. Cài Node.js 20.12+ và MySQL Server 8.0.
+2. Mở MySQL Workbench, chạy toàn bộ database/booknest.sql.
+3. Copy .env.example thành .env và điền thông tin MySQL.
+4. Mở terminal tại thư mục dự án, chạy: npm install
+5. Chạy: npm start
+6. Mở: http://localhost:3000
+7. Kiểm tra: http://localhost:3000/api/health
+8. Với database mới, đăng nhập Quản lý lần đầu để khởi tạo snapshot dữ liệu nhà sách. Sau đó các tài khoản Thủ kho, Thu ngân, Khách hàng và Giám đốc mới sử dụng được.
+
+KHÔNG mở index.html bằng Live Server hoặc file:// vì frontend cần Node.js API.
+
+TÀI KHOẢN DEMO
+Quản lý: manager / ql123456
+Thủ kho: kho / kho123456
+Thu ngân: thungan / tn123456
+Khách hàng: kh001 / kh123456
+Giám đốc (chỉ xem): giamdoc / gd123456
+
+TÀI LIỆU
+- README_VI.md: kiến trúc, API, cách chạy, triển khai online và giới hạn.
+- DEPLOY_RENDER_TIDB.md: hướng dẫn đưa website lên Internet để giảng viên truy cập.
+- database/booknest.sql: tạo database và các bảng.
+- TEST_CASES.md: danh sách kiểm tra trước khi nộp.
+
+GHI CHÚ
+Khách hàng chỉ có màn hình Tra cứu sách, Giỏ hàng và Thông báo của chính tài khoản. Giỏ hàng và thông báo được lưu theo tài khoản; không dùng chung giữa hai người dùng.
+Dữ liệu nghiệp vụ được lưu qua Node.js API vào MySQL; giỏ hàng và thông báo tách riêng theo tài khoản. Khách hàng có thể đặt mua từ giỏ hàng, chọn tiền mặt khi nhận hoặc thanh toán trực tuyến qua ZaloPay sandbox (chuyển khoản ngân hàng/ví tương thích); không thu tiền thật. Khi chưa có khóa sandbox, phần online chưa thể tạo giao dịch. Khuyến mãi BM6 áp dụng theo tổng hóa đơn, không chọn đầu sách. Chatbot là trợ lý theo quy tắc. Chưa có URL hosting công khai trong gói.
+
+THÔNG BÁO VÀ THANH TOÁN
+- Thông báo tách theo tài khoản; ví dụ: tiếp nhận đơn, khuyến mãi mới, xác nhận thanh toán từ cổng sandbox, lập thẻ thành viên, ghi nhận phiếu thu/đổi trả.
+- Giỏ hàng cho phép đặt mua trực tiếp; chọn tiền mặt khi nhận hoặc thanh toán trực tuyến qua ZaloPay sandbox. Trạng thái thanh toán chỉ cập nhật sau callback có chữ ký hợp lệ hoặc truy vấn server-to-server; không có nút tự xác nhận. Không chuyển tiền thật trong sandbox.
+- BM6 áp dụng theo tổng hóa đơn, không chọn phạm vi đầu sách.
+
+Tiến độ đơn hàng: Chờ xác nhận / Chờ thanh toán → Nhà sách xác nhận → Chuẩn bị hàng → Giao hàng → Hoàn tất. Thanh tiến độ có 3 bước; khách chỉ hủy khi nhà sách chưa xác nhận. Đơn chỉ tạo hóa đơn và trừ tồn vật lý khi giao thành công.
