@@ -67,8 +67,8 @@ if missing_refs:
 app_source = (ROOT / 'app.js').read_text(encoding='utf-8')
 server_source = (ROOT / 'server.js').read_text(encoding='utf-8')
 required_contracts = {
-    'customer pages allow own profile, book lookup, cart and notifications only':
-        "return ['lookupBooks','lookupCustomers','cart','notifications'].includes(page)" in app_source and "state.customers = state.customers.filter(item => item.id === ownId)" in server_source and "state.invoices = (state.invoices || []).filter(item => item.customerId === ownId)" in server_source and "if(req.user.VaiTro==='customer') customerUserId=req.user.MaNguoiDung" in server_source,
+    'customer pages allow own profile, book lookup, cart, whole-order returns and support':
+        "state.role === 'customer') return ['lookupBooks','lookupCustomers','cart','customerReturns','supportInbox','notifications'].includes(page)" in app_source and "state.customers = state.customers.filter(item => item.id === ownId)" in server_source and "state.invoices = (state.invoices || []).filter(item => item.customerId === ownId)" in server_source and "if(req.user.VaiTro==='customer') customerUserId=req.user.MaNguoiDung" in server_source,
     'per-account notification filtering in frontend':
         'n.recipientUserId===userId' in app_source,
     'promotion form states QĐ6 total-invoice scope':
@@ -91,10 +91,24 @@ required_contracts = {
         'PhamViApDungJSON' not in sql and 'GiaTriHoaDonToiThieu' in sql and 'GiaTriHoaDonToiDa' in sql and 'TangKemSach' in sql,
     'backend validates operational state transitions and stock-ledger consistency':
         'function validateStateTransition' in server_source and 'Nhật ký nhập/xuất kho không khớp giao dịch' in server_source,
-    'cashier cannot alter customer identity/profile through state API':
-        'Thu ngân chỉ được tra cứu khách hàng; không được sửa hồ sơ khách hàng.' in server_source,
-    'director is read-only for reports/history while customer can use support assistant':
-        all(token in app_source for token in ["director:['notifications','reportStock','reportDebt','reportRevenue','lookupInvoices','orders','stockHistory','returnHistory']", "state.role==='director'", "data-action=\"print\""]) and "if (req.user.VaiTro === 'director')" in server_source and "req.user.VaiTro==='customer'" in server_source,
+    'cashier can edit customer contact profile while server protects financial fields':
+        "'edit-customer':['manager','cashier']" in app_source and "if (action === 'edit-customer') return ['manager','cashier'].includes(state.role)" in app_source and "const allowedProfileFields = ['name','phone','email','address','birthDate']" in server_source and "Thu ngân không được thêm hoặc xóa hồ sơ khách hàng." in server_source and "không khớp giao dịch phát sinh." in server_source,
+    'director is read-only for reports/history and support, while every role can access the support area':
+        all(token in app_source for token in ["director:['notifications','reportStock','reportDebt','reportRevenue','lookupInvoices','orders','stockHistory','returnHistory','supportInbox']", "state.role==='director'", "data-action=\"print\""]) and "req.user.VaiTro==='director'" in server_source and "/api/support/conversations" in server_source and "/api/support/messages" in server_source,
+
+    'all export and history pages expose print actions':
+        all(token in app_source for token in [
+            "printButton('In báo cáo')", "printButton('In nhật ký nhập xuất kho')",
+            "printButton('In lịch sử')", "printButton('In danh sách đơn hàng')"
+        ]),
+    'support page checkbox is permanently visible and enabled in permission defaults':
+        "key==='supportInbox'" in app_source and "(luôn bật)" in app_source and "state.rolePermissions.customer = ['lookupBooks','lookupCustomers','cart','customerReturns','notifications','supportInbox']" in app_source,
+    'cashier customer edit checkbox is visible and mandatory':
+        "requiredCashierEdit=actionKey==='edit-customer'&&selectedPermissionRole==='cashier'" in app_source and "state.actionPermissions['edit-customer'] = [...new Set([...(state.actionPermissions['edit-customer'] || []), 'manager', 'cashier'])]" in app_source,
+    'customer profile explicitly displays customer phone and emergency hotline':
+        'Điện thoại khách hàng' in app_source and 'Hotline nhà sách' in app_source and 'tel:123456789' in app_source,
+    'warehouse, cashier, manager, director and customer can open support chat':
+        "if (page === 'supportInbox') return true" in app_source and "else customerUserId=String(req.query.customerUserId||'')" in server_source and "else customerUserId=String(req.body?.customerUserId||'')" in server_source,
     'customer can re-open pending online orders from their cart':
         'create-online-payment' in app_source and 'query-online-payment' in app_source and 'Đơn hàng của tôi' in app_source,
     'customer cancels only before store confirmation and staff can cancel paid pending orders for refund':
@@ -114,6 +128,18 @@ required_contracts = {
         'uq_nguoidung_khachhang (MaKhachHang)' in sql and 'fk_nguoidung_khachhang' in sql,
     'customer return request applies to a delivered whole order only':
         "data-action=\"request-whole-order-return\"" in app_source and "order.status!=='HOAN_THANH'" in server_source and "Hóa đơn đã có giao dịch trả từng phần; không thể mở yêu cầu trả toàn bộ đơn." in server_source,
+    'return deadline is fixed to seven days in customer UI, BM4 and backend request validation':
+        'const RETURN_WINDOW_DAYS = 7' in app_source and 'returnDays:RETURN_WINDOW_DAYS' in app_source and "if (toInteger(setting.returnDays ?? 7) !== 7)" in server_source and 'const returnDays=7;' in server_source and 'state.settings = { ...(state.settings || {}), returnDays:7 }' in server_source,
+    'customer return flow selects invoice, confirms request and shows each processing stage':
+        all(token in app_source for token in ['openWholeOrderReturnModal','submit-whole-order-return','Đã nhận yêu cầu – đang xem xét','Đã xác nhận – đang xử lý','Yêu cầu trả sách đã hoàn tất']),
+    'cashier return actions depend on pending/accepted status and backend prevents repeated decisions':
+        all(token in app_source for token in ["item.status==='CHO_TIEP_NHAN'",'data-action="return-request-accept"','data-action="return-request-reject"','data-action="return-request-complete"']) and "if(['DA_TIEP_NHAN','TU_CHOI'].includes(target)&&request.TrangThai!=='CHO_TIEP_NHAN')" in server_source,
+    'return request notifications include customer and invoice details and are sent to cashier':
+        'requestMessage=`Khách hàng ${customerLabel}' in server_source and "notifyRole(connection,'cashier',requestMessage,'warning')" in server_source,
+    'all displayed emergency hotline links use the requested spaced phone format':
+        html.count('123 456 789') >= 3 and 'href="tel:123456789"' in html and '123 456 789</a>' in app_source,
+    'report print controls trigger the browser print dialog':
+        "else if(action==='print')window.print();" in app_source and all(token in app_source for token in ["printButton('In báo cáo')","printButton('In nhật ký nhập xuất kho')","printButton('In lịch sử')"]),
     'support reply form uses delegated submit handling for dynamically rendered inbox':
         "e.target?.id==='support-reply-form'" in app_source and "addEventListener('submit'" in app_source and 'const supportReplyForm=document.getElementById' not in app_source,
     'warehouse can edit book metadata without editing stock directly':
@@ -122,8 +148,8 @@ required_contracts = {
         all(token in app_source for token in ["pageHeading('Báo cáo tồn kho'", "pageHeading('Báo cáo công nợ'", "pageHeading('Báo cáo doanh thu'", "data-action=\"print\"", 'In phiếu thu', 'In phiếu trả']),
     'online payment QR encodes order id and amount and is visibly demo when not configured':
         'BOOKNEST-DEMO|ORDER=${order.id}|AMOUNT=${amount}' in server_source and 'QRCode.toDataURL' in server_source and 'QR DEMO' in app_source and 'paymentProvider' in app_source,
-    'support widget and mock bookstore contact exist':
-        'chat-mode-support' in html and 'tel:0900000000' in html and 'XXX' in html and 'YYY' in html,
+    'support widget and emergency hotline are present for all logged-in roles':
+        'chat-mode-support' in html and 'tel:123456789' in html and 'Hỗ trợ khẩn cấp' in html and 'data-action=\"open-chat\"' in html and "'supportInbox'" in app_source,
 }
 failed_contracts = [name for name, passed in required_contracts.items() if not passed]
 if failed_contracts:
